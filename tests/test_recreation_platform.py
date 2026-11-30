@@ -1,8 +1,9 @@
 import tempfile
+import threading
 import unittest
 import requests
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from src.recreation import RecreationBatch, RecreationStopped
 from src.recreation_platform import (
@@ -14,6 +15,100 @@ from src.media import run
 
 
 class RecreationPlatformTests(unittest.TestCase):
+    def test_prefetch_overlaps_transfer_but_skips_existing_and_filtered_material(self):
+        with tempfile.TemporaryDirectory() as folder:
+            batch = RecreationBatch.create(folder, [{'id':'4100','name':'测试剧'}], exclude_name='小方块')
+            batch.record_page(batch.state['dramas'][0], [
+                {'id':str(i),'name':('小方块' if i==2 else '二创')} for i in range(1,6)], 1)
+            saved = batch.download_target(batch.state['sources'][2])
+            saved.parent.mkdir(parents=True)
+            saved.touch()
+            requested = []
+            ahead = threading.Event()
+            client = Mock()
+            def source(identity, **kwargs):
+                requested.append(identity)
+                if identity == '4':
+                    ahead.set()
+                return identity
+            client.source_url.side_effect = source
+            def transfer(url, partial, **kwargs):
+                if url == '1':
+                    if not ahead.wait(3) or requested != ['1', '4']:
+                        raise AssertionError('one future source expected during the first transfer')
+                partial.write_bytes(b'fixture')
+            with patch('src.recreation.validate_video', return_value={}), \
+                 patch('src.recreation_platform.validate_video', return_value={}):
+                result = download_platform_materials(batch,client,transfer=transfer,prefetch_next=True)
+            self.assertEqual(requested, ['1','4','5'])
+            self.assertEqual(result['completed'], 4)
+            self.assertEqual(result['excluded'], 1)
+            self.assertFalse(result['remaining_ids'])
+
+    def test_prefetched_login_failure_keeps_current_video_and_unstarted_items(self):
+        from src.recreation_platform import DownloadQueueBlocked
+        with tempfile.TemporaryDirectory() as folder:
+            batch = RecreationBatch.create(folder, [{'id':'4100','name':'测试剧'}])
+            batch.record_page(batch.state['dramas'][0], [{'id':str(i), 'name':'二创'} for i in (1,2,3)], 1)
+            client = Mock()
+            client.source_url.side_effect = ['first', DownloadQueueBlocked('重新登录')]
+            with patch('src.recreation.validate_video', return_value={}):
+                result = download_platform_materials(batch,client,prefetch_next=True,
+                    transfer=lambda _url, partial, **kwargs: partial.write_bytes(b'first'))
+            self.assertEqual(result['completed'],1)
+            self.assertEqual(result['remaining_ids'],['4100_2','4100_3'])
+            self.assertEqual(result['pause_reason'],'重新登录')
+            self.assertEqual(client.source_url.call_count,2)
+
+    def test_prefetched_cdn_rejection_refreshes_only_that_url_once(self):
+        from src.recreation_platform import MaterialURLRejected
+        with tempfile.TemporaryDirectory() as folder:
+            batch = RecreationBatch.create(folder, [{'id':'4100','name':'测试剧'}])
+            batch.record_page(batch.state['dramas'][0], [{'id':str(i), 'name':'二创'} for i in (1,2)], 1)
+            client = Mock()
+            client.source_url.side_effect = ['first', 'old', 'fresh']
+            tries = []
+            def transfer(url, partial, **kwargs):
+                tries.append(url)
+                if url == 'old':
+                    raise MaterialURLRejected('HTTP 403')
+                partial.write_bytes(b'valid')
+            with patch('src.recreation.validate_video', return_value={}):
+                result = download_platform_materials(batch,client,prefetch_next=True,transfer=transfer)
+            self.assertEqual(tries,['first','old','fresh'])
+            self.assertEqual([c.args[0] for c in client.source_url.call_args_list],['1','2','2'])
+            self.assertEqual(result['completed'],2)
+
+    def test_pausing_cancels_inflight_prefetch_before_return_and_does_not_start_next_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            batch = RecreationBatch.create(folder, [{'id':'4100','name':'测试剧'}])
+            batch.record_page(batch.state['dramas'][0], [{'id':str(i), 'name':'二创'} for i in (1,2,3)], 1)
+            paused, ahead, observed_stop = (threading.Event() for _ in range(3))
+            client = Mock()
+            def source(identity, *, cancelled=None):
+                if identity == '2':
+                    ahead.set()
+                    if not paused.wait(3) or not cancelled():
+                        raise AssertionError('pending request did not receive stop')
+                    observed_stop.set()
+                    raise RecreationStopped()
+                return identity
+            client.source_url.side_effect = source
+            def transfer(_url, partial, **kwargs):
+                if not ahead.wait(3):
+                    raise AssertionError('next address fetch was not started')
+                partial.write_bytes(b'valid')
+            def progress(event):
+                if event['phase'] == 'downloaded':
+                    paused.set()
+            with patch('src.recreation.validate_video', return_value={}):
+                result = download_platform_materials(batch, client, transfer=transfer,
+                    prefetch_next=True, should_stop=paused.is_set, progress=progress)
+            self.assertTrue(observed_stop.is_set())
+            self.assertTrue(result['stopped'])
+            self.assertEqual(result['completed'],1)
+            self.assertEqual(result['remaining_ids'],['4100_2','4100_3'])
+            self.assertEqual([c.args[0] for c in client.source_url.call_args_list],['1','2'])
     def test_login_or_network_pause_keeps_incomplete_items_without_touching_later_files(self):
         from unittest.mock import Mock
         from src.recreation_platform import DownloadQueueBlocked

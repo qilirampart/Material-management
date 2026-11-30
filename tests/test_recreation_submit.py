@@ -9,7 +9,7 @@ from src.recreation_submit import submit_uploaded_batch, submit_script
 
 class SubmitTests(unittest.TestCase):
     def test_browser_clicks_native_control_once_and_only_for_exact_form(self):
-        scripts=json.dumps([submit_script(s,'batch-q',['case.mp4'],'4100','编导')
+        scripts=json.dumps([submit_script(s,'batch-q',['case.mp4'],'4100','编导',business_line='cltplay')
                             for s in ('open','confirm','status','clean')],ensure_ascii=False)
         setup=r"""
         const window={}, location={href:'https://market.wuread.cn/market-admin/', origin:'https://market.wuread.cn'};
@@ -17,7 +17,7 @@ class SubmitTests(unittest.TestCase):
         const box={querySelectorAll:s=>s.endsWith('-success')?[{}]:[]};
         const input={files:[{name:'case.mp4'}],closest:()=>box};
         const director='编导';
-        let departments=['额外部门'];
+        let departments=['额外部门'], lineMode='unlimited', lines=[];
         const manager={uploadVideoFiles:[{name:'case',path:'media/case',directOss:true}],
           showOssUploadResult(){nativeCount++;receipt=true;}};
         const accept={innerText:'确定',click:()=>{confirmed++;prompt=false;manager.showOssUploadResult([{id:88,bookId:4100}],'',()=>{});}};
@@ -28,27 +28,33 @@ class SubmitTests(unittest.TestCase):
         const button={innerText:'提交审核',getAttribute:()=> 'MaterialInfoDlg.addSubmit(0)',
           getClientRects:()=>[{}],click:()=>{opened++;prompt=true;}};
         const doc={querySelector:s=>s==='#isShowOssUpload'||s.includes('viewRange')?{value:'1'}
-          :s==='#uploadSaveFlag'?{value:'new'}:s==='#sourceType'?{value:'video'}:input,
+          :s==='#uploadSaveFlag'?{value:'new'}:s==='#sourceType'?{value:'video'}:
+            s.includes('usablePlineFormMode')?{value:lineMode}:input,
           querySelectorAll:s=>s==='button,a'?[button]:s==='.layui-layer'&&receipt?[layer]:[]};
         const frame={src:location.origin+'/market-admin/material/material/material_add',contentDocument:doc,
-          contentWindow:{MaterialInfoDlg:manager,formSelects:{value:s=>s==='bookIdSelect'?['4100']:s==='directorSelect'?[director]:departments}}};
+          contentWindow:{MaterialInfoDlg:manager,formSelects:{value:s=>s==='bookIdSelect'?['4100']:s==='directorSelect'?[director]:
+            s==='usablePlineFormSelect'?lines:departments}}};
         const parent={querySelectorAll:s=>s==='iframe'?(forms?[frame]:[]):[]};
         const main={src:location.origin+'/market-admin/material/material',contentDocument:parent};
         const document={querySelectorAll:s=>s==='iframe'?[main]:(prompt?[modal]:[])};
         """
         result=subprocess.run(['node','-e',setup+'const steps='+scripts+''';
           const wrong=eval(steps[0]);departments=['客户端二组'];
+          const lineMissing=eval(steps[0]);lineMode='specified';lines=['cltplay'];
           const first=eval(steps[0]),duplicateOpen=eval(steps[0]);
+          lines=['other'];const lineChanged=eval(steps[1]);lines=['cltplay'];
           manager.uploadVideoFiles[0].path='changed';const changed=eval(steps[1]);
           manager.uploadVideoFiles[0].path='media/case';
           const acceptOnce=eval(steps[1]),duplicateConfirm=eval(steps[1]),ack=eval(steps[2]);
           const cleaning=eval(steps[3]),cleaned=eval(steps[3]);
-          console.log(JSON.stringify({wrong,first,duplicateOpen,changed,acceptOnce,duplicateConfirm,ack,cleaning,
+          console.log(JSON.stringify({wrong,lineMissing,lineChanged,first,duplicateOpen,changed,acceptOnce,duplicateConfirm,ack,cleaning,
             cleaned,opened,confirmed,closed,nativeCount}));
           '''],encoding='utf-8',capture_output=True,check=True)
         data=json.loads(result.stdout)
         for key in ('wrong','duplicateOpen','changed','duplicateConfirm'):
             self.assertIn('error',data[key])
+        for key in ('lineMissing','lineChanged'):
+            self.assertIn('业务线',data[key]['error'])
         self.assertTrue(data['cleaned']['closed'])
         self.assertEqual(data['ack']['receipt'],{'partial':False,'items':[{'id':'88','drama':'4100'}]})
         self.assertEqual([data[k] for k in ('opened','confirmed','closed','nativeCount')],[1,1,1,1])

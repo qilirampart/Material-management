@@ -84,7 +84,7 @@ def build_upload_file_input_script():
 
 
 def build_upload_form_script(*, director, drama_name, drama_platform_id, file_count, request_file_dialog=True,
-                             departments=None):
+                             departments=None, business_line=''):
     payload = json.dumps({
         "director": str(director).strip(),
         "dramaName": str(drama_name).strip(),
@@ -92,6 +92,7 @@ def build_upload_form_script(*, director, drama_name, drama_platform_id, file_co
         "departments": FIXED_DEPARTMENTS if departments is None else list(departments),
         "fileCount": int(file_count),
         "requestFileDialog": bool(request_file_dialog),
+        "businessLine": business_line,
     }, ensure_ascii=False)
     return f"""(() => {{
   const data = {payload};
@@ -177,6 +178,18 @@ def build_upload_form_script(*, director, drama_name, drama_platform_id, file_co
     radio('payFlag', '1');
     radio('viewRange', '1');
     setXm('deptSelect', data.departments);
+    if (data.businessLine) {{
+      const choice = doc.querySelector('input[type=radio][name="usablePlineFormMode"][value="specified"]');
+      const select = doc.querySelector('[xm-select="usablePlineFormSelect"]');
+      if (!choice || !select || ![...select.options].some(o => o.value === data.businessLine && !o.disabled))
+        throw new Error('智投未提供指定的可用业务线，请在智投核对');
+      if (!choice.checked && choice.nextElementSibling?.matches('.layui-form-radio'))
+        choice.nextElementSibling.click();
+      radio('usablePlineFormMode', 'specified');
+      setXm('usablePlineFormSelect', [data.businessLine]);
+      if (!choice.checked || JSON.stringify(selectedValues('usablePlineFormSelect')) !== JSON.stringify([data.businessLine]))
+        throw new Error('可用业务线未设置成功，请在智投核对');
+    }}
     const fileInput = doc.querySelector('#uploadVideoFile');
     if (!fileInput) throw new Error('未找到视频文件选择控件');
     if (data.requestFileDialog) {{

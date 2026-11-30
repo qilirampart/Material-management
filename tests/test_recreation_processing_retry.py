@@ -4,8 +4,8 @@ import time
 import unittest
 from pathlib import Path
 from shutil import copyfile
-from threading import Barrier
-from unittest.mock import patch
+from threading import Barrier, Event
+from unittest.mock import Mock, patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 from PySide6.QtCore import Qt, QTimer
@@ -73,6 +73,95 @@ class ProcessingRetryTests(unittest.TestCase):
             self.assertEqual(panel.failures, [])
             self.assertFalse(panel.retry_button.isEnabled())
             page.close()
+
+    def test_only_opted_in_manual_upload_allows_other_drama_md5_and_keeps_records_separate(self):
+        from src.recreation_processing import generate_variants
+        from src.recreation_upload import record_upload
+        with tempfile.TemporaryDirectory() as folder:
+            page, batch, good, bad = self.fixture(Path(folder))
+            copyfile(good, bad)
+            uploading = page.workspace.create('4200-正在上传')[0]
+            group = {'number': 1, 'folder':str(uploading.folder), 'drama_id':'4200',
+                     'drama':'正在上传', 'outputs':[{'path':str(good)}], 'auto_submit':False}
+            record_upload(group, 'acceptance', 'review', names=['upload-frozen.mp4'])
+            page.upload_groups = [group]
+            page.current_upload = group
+            page.upload_attempt = 'acceptance'
+            page.upload_task = Mock()
+            page.upload_busy = True
+            page.upload_transfer_active = True
+            page.speed_config['md5_lanes'] = 2
+            self.assertTrue(page.md5_start_blocked())
+            page.speed_config['md5_upload_overlap'] = True
+            group['auto_submit'] = True
+            self.assertTrue(page.md5_start_blocked())
+            group['auto_submit'] = False
+            page.upload_transfer_active = False
+            self.assertTrue(page.md5_start_blocked())
+            page.upload_transfer_active = True
+            same_drama = {**page.md5.items[0], 'drama_id':'4200'}
+            self.assertTrue(page.md5_upload_overlap_conflict([same_drama]))
+            same_folder = {**page.md5.items[0], 'batch_folder':str(uploading.folder)}
+            self.assertTrue(page.md5_upload_overlap_conflict([same_folder]))
+            with patch('src.recreation_processing.resource_issue', return_value='当前可用内存不足'):
+                page.md5.start()
+                self.assertFalse(page.md5.busy)
+                self.assertIn('内存不足', page.md5.status.text())
+                self.assertTrue(page.upload_busy)
+            with patch('src.recreation_processing.resource_issue', return_value=''), \
+                 patch('src.recreation_processing.generate_variants', wraps=generate_variants) as generate:
+                page.md5.start()
+                self.assertTrue(page.md5.busy)
+                self.assertTrue(page.upload_busy)
+                page.upload_task.isRunning.return_value = False
+                page.upload_completed({'uploaded':1,'stopped':False})
+                self.wait(page.md5)
+                generate.assert_called_once()
+            self.assertEqual(len(RecreationBatch.load(batch.folder).state['outputs']),3)
+            entry = RecreationBatch.load(uploading.folder).state['uploads'][0]
+            self.assertEqual(entry['status'],'uploaded')
+            self.assertEqual(entry['platform_names'],{str(good):'upload-frozen.mp4'})
+            self.assertFalse(entry['submitted'])
+            page.close()
+
+    def test_manual_transfer_progress_opens_and_closes_overlap_window(self):
+        with tempfile.TemporaryDirectory() as folder:
+            page, _, source, _ = self.fixture(Path(folder))
+            batch = page.workspace.create('4200-上传测试')[0]
+            group = {'number':1, 'folder':str(batch.folder), 'drama_id':'4200', 'drama':'上传测试',
+                     'outputs':[{'path':str(source)}], 'auto_submit':False}
+            page.speed_config['md5_upload_overlap'] = True
+            page.upload_groups = [group]
+            page.current_upload = group
+            page.upload_busy = page.auto_upload_pending = True
+            page.upload_ws = 'ws://fixture'
+            page.platform.upload_batches = [{'items':[{'original_path':str(source), 'upload_name':'sample.mp4'}]}]
+            release = Event()
+            def transfer(*args, progress, **kwargs):
+                progress({'running':True, 'uploaded':0, 'failed':0})
+                if not release.wait(8):
+                    raise TimeoutError
+                return {'stopped':False, 'uploaded':1, 'failed':0}
+            def wait_for(predicate):
+                deadline = time.monotonic()+4
+                while not predicate() and time.monotonic()<deadline:
+                    self.app.processEvents()
+                    time.sleep(.01)
+                self.assertTrue(predicate())
+            try:
+                self.assertTrue(page.md5_start_blocked())
+                with patch('src.recreation_workflow.upload_files', side_effect=transfer):
+                    page.files_for_upload_ready({})
+                    try:
+                        wait_for(page.only_manual_upload_active)
+                    finally:
+                        release.set()
+                        wait_for(lambda: not page.upload_busy and not page.upload_task.isRunning())
+                self.assertFalse(page.upload_transfer_active)
+                self.assertEqual(RecreationBatch.load(batch.folder).state['uploads'][0]['status'], 'uploaded')
+            finally:
+                release.set()
+                page.close()
 
     def test_outputs_with_record_save_failure_are_not_retried(self):
         with tempfile.TemporaryDirectory() as folder:

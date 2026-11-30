@@ -207,6 +207,14 @@ class SettingsPage(QWidget):
         self.md5_overlap = QCheckBox('允许抖音纯下载与改 MD5 同时运行')
         self.md5_overlap.setChecked(bool(config.get('md5_overlap',False)))
         box.addWidget(self.md5_overlap)
+        self.md5_upload_overlap = QCheckBox('试用：智投传文件时允许处理其他剧目的 MD5')
+        self.md5_upload_overlap.setChecked(bool(config.get('md5_upload_overlap', False)))
+        self.md5_upload_overlap.setToolTip('先导入另一部剧的素材。仅在助手已开始传输、提交方式为手动时以单路处理。')
+        box.addWidget(self.md5_upload_overlap)
+        self.recreation_prefetch = QCheckBox('试用：智投下载时提前获取下一条地址')
+        self.recreation_prefetch.setChecked(config.get('recreation_prefetch') is True)
+        self.recreation_prefetch.setToolTip('仍一次传输一个文件，仅提前获取同批次下一条待下载素材的地址；智投请求间隔不变。')
+        box.addWidget(self.recreation_prefetch)
         self.desktop_notices = QCheckBox('离开任务页时显示任务提醒')
         self.desktop_notices.setChecked(config.get('desktop_notices',True))
         box.addWidget(self.desktop_notices)
@@ -233,7 +241,7 @@ class SettingsPage(QWidget):
             grid.addWidget(entry, index // 2, index % 2)
             dialog = QDialog(self)
             dialog.setWindowTitle(text)
-            dialog.resize(660, 590 if key == 'storage' else 510)
+            dialog.resize(660, 650 if key == 'storage' else 510)
             dialog.setMinimumSize(500, 360)
             layout = QVBoxLayout(dialog)
             scroll = QScrollArea()
@@ -268,10 +276,11 @@ class SettingsPage(QWidget):
         snapshot = (copy.deepcopy(self.entries), self.profiles.currentData(),
                     {k: e.text() for k, e in self.fields.items()}, self.phrases.toPlainText(),
                     self.website.text(), self.restore.isChecked(), self.auto_update.isChecked(),
-                    self.md5_lanes.currentIndex(),self.md5_overlap.isChecked(),self.desktop_notices.isChecked())
+                    self.md5_lanes.currentIndex(),self.md5_overlap.isChecked(),self.md5_upload_overlap.isChecked(),
+                    self.recreation_prefetch.isChecked(),self.desktop_notices.isChecked())
         self.dialog_messages[key].setText('修改后点击保存，取消不会保存本次修改。')
         if self.dialogs[key].exec() != QDialog.Accepted:
-            entries, wanted, fields, phrases, website, restore, updates, lanes, overlap, notices = snapshot
+            entries, wanted, fields, phrases, website, restore, updates, lanes, overlap, upload_overlap, prefetch, notices = snapshot
             self.entries = entries
             self.rebuild_profiles(wanted)
             for k, text in fields.items():
@@ -282,6 +291,8 @@ class SettingsPage(QWidget):
             self.auto_update.setChecked(updates)
             self.md5_lanes.setCurrentIndex(lanes)
             self.md5_overlap.setChecked(overlap)
+            self.md5_upload_overlap.setChecked(upload_overlap)
+            self.recreation_prefetch.setChecked(prefetch)
             self.desktop_notices.setChecked(notices)
 
     def save_dialog(self, dialog):
@@ -508,6 +519,8 @@ class SettingsPage(QWidget):
         config.update(model_config_path=str(path), model_profile_id=self.profiles.currentData() or '',
                       restore_batch=self.restore.isChecked(), auto_check_update=self.auto_update.isChecked(),
                       md5_lanes=self.md5_lanes.currentData(), md5_overlap=self.md5_overlap.isChecked(),
+                      md5_upload_overlap=self.md5_upload_overlap.isChecked(),
+                      recreation_prefetch=self.recreation_prefetch.isChecked(),
                       desktop_notices=self.desktop_notices.isChecked())
         self.config = config
         self.saved.emit(config)

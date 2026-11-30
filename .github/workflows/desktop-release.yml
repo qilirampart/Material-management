@@ -14,7 +14,7 @@ on:
       version:
         description: Release version without the v prefix
         required: true
-        default: 0.5.9
+        default: 0.5.10
         type: string
 
 permissions:
@@ -117,10 +117,13 @@ jobs:
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           PYTHONIOENCODING: utf-8
+          GH_TOKEN: ${{ github.token }}
         run: |
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DUpgradeTestBuild "/DAppVersion=${env:RELEASE_VERSION}" /DPackageOutputDir=output/upgrade-installer /DSetupBaseName=UpgradeAcceptance installer.iss
-          if ($LASTEXITCODE -ne 0) { throw 'Upgrade acceptance installer compilation failed' }
-          python scripts/verify_windows_upgrade.py --installer output/upgrade-installer/UpgradeAcceptance.exe --evidence output/upgrade-evidence
+          gh release download --repo "${{ github.repository }}" --pattern 'DianzhongMaterialAssistant-Setup-*.exe' --dir output/previous-installer
+          if ($LASTEXITCODE -ne 0) { throw 'Could not download the previous public Windows installer' }
+          $previous = @(Get-ChildItem -LiteralPath output/previous-installer -File -Filter '*.exe')
+          if ($previous.Count -ne 1) { throw 'Expected exactly one previous Windows installer' }
+          python scripts/verify_windows_upgrade.py --previous-installer $previous[0].FullName --installer "release/DianzhongMaterialAssistant-Setup-${env:RELEASE_VERSION}.exe" --evidence output/upgrade-evidence
           if ($LASTEXITCODE -ne 0) { throw 'Installed upgrade validation failed' }
       - uses: actions/upload-artifact@v4
         if: always()
@@ -198,11 +201,13 @@ jobs:
           name: v${{ needs.prepare.outputs.version }}
           generate_release_notes: true
           body: |
-            智投手动查询：每个批次可单独设置名称包含和排除条件。
+            **智投下载试用提速**：可在「设置 → 任务与存储」开启「智投下载时提前获取下一条地址」。仍一次下载一个文件，默认关闭。
 
-            在「设置 → 任务与存储」可选双路改 MD5，也可开启与单路抖音纯下载同时运行。默认保持单路和不重叠；资源不足时不会强开。
+            **上传续批**：状态读取超时不会重复上传。可在上传页核对本批并保留队列，确认后继续下一批。
 
-            左侧新增「任务提醒」。整轮结束或需要处理时记录结果；离开任务页可发系统通知。自动上传正常换批不逐批提醒。
+            **可用业务线**：可指定「客户端-付费短剧」，选择保存在本机；默认保持智投原设置。
+
+            **流程增强**：多剧可批量处理并暂停后续跑；定时扫描可自定义名称筛选；上传页可查看本轮按剧汇总。手动上传和另一部剧的单路改 MD5 可选择同时运行，默认关闭。
 
             Windows：推荐下载 `DianzhongMaterialAssistant-Setup-版本号.exe` 完整安装包，无需另装 Python 或 FFmpeg。
 

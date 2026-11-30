@@ -55,18 +55,19 @@ class RecreationWorkspace:
         save_json(self.path, {'schema': 1, 'batches': self.folders, 'last_batch': self.last_batch,
                              'download_queue': self.queue, 'processing_inputs': self.inputs})
 
-    def register(self, batch):
+    def register(self, batch, *, remember=True):
         folder = str(batch.folder)
         if folder not in self.folders:
             self.folders.append(folder)
-        self.last_batch = folder
+        if remember:
+            self.last_batch = folder
         self.save()
 
-    def create(self, text, *, exclude_name='', include_name=None):
+    def create(self, text, *, exclude_name='', include_name=None, remember=True):
         result = []
         for drama in parse_dramas(text):
             batch = RecreationBatch.create(self.root, [drama],exclude_name=exclude_name,include_name=include_name)
-            self.register(batch)
+            self.register(batch, remember=remember)
             result.append(batch)
         return result
 

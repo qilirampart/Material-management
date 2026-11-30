@@ -9,7 +9,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from src.batch import save_json
-from src.material_name_filter import normalize_exclude_name, name_is_excluded
+from src.material_name_filter import NameFilter, normalize_exclude_name, normalize_name_terms
 from src.material_variants import VariantOptions, generate_variants
 from src.micro_presets import validate_settings
 from src.recreation import RecreationBatch
@@ -34,6 +34,9 @@ def validate_schedule(task):
             raise InvalidSchedule()
         if not isinstance(task['exclude'],str) or not isinstance(task['status'],str):
             raise InvalidSchedule()
+        if 'include' in task:
+            normalize_name_terms(task['include'])
+            normalize_name_terms(task['exclude'])
         if not isinstance(task.get('attention',False),bool) or not isinstance(task.get('template',''),str):
             raise InvalidSchedule()
         pending, mode, options = task['pending'], task['mode'], task['options']
@@ -122,7 +125,7 @@ class DownloadHistory:
             return {row[0] for row in db.execute('SELECT material FROM downloaded WHERE drama=?', (drama,))}
 
 
-def make_schedule(drama, at, exclude, mode, uploader, variants, settings, now):
+def make_schedule(drama, at, exclude, mode, uploader, variants, settings, now, *, include=None):
     if not re.fullmatch(r'[0-9]+', drama.strip()):
         raise ValueError('请输入纯数字剧目 ID')
     if not re.fullmatch(r'\d\d:\d\d', at):
@@ -136,8 +139,11 @@ def make_schedule(drama, at, exclude, mode, uploader, variants, settings, now):
             raise ValueError('请填写上传人缩写，用于成品命名')
         extra = validate_settings(settings) if mode == 'micro' else {}
         options = asdict(VariantOptions(mode=mode, variants=variants, uploader=uploader.strip(), **extra).validate())
+    filters = ({'include': ', '.join(normalize_name_terms(include)),
+                'exclude': ', '.join(normalize_name_terms(exclude))}
+               if include is not None else {'exclude': normalize_exclude_name(exclude)})
     return {'schema': 1, 'enabled': True, 'drama': drama.strip(), 'at': at,
-            'exclude': normalize_exclude_name(exclude), 'mode': mode, 'options': options,
+            **filters, 'mode': mode, 'options': options,
             'start': now.date().isoformat(), 'last_day': '', 'pending': None, 'status': ''}
 
 
@@ -156,19 +162,25 @@ def due_window(task, now: datetime):
     return start, day.isoformat()
 
 
-def run_schedule(task, batch, client, history, window, should_stop, *, progress=None, queued_ids=()):
+def run_schedule(task, batch, client, history, window, should_stop, *, progress=None, queued_ids=(),
+                 include_previously_downloaded=False):
+    custom = 'include' in task
+    if custom:
+        batch.state.update(include_name=task['include'], exclude_name=task['exclude'])
+    filters = NameFilter.for_batch(batch.state if custom else {'exclude_name': task['exclude']})
     if 'scheduled_sources' not in batch.state:
         if batch.state['collection_status'] != 'complete':
             result = collect_platform_materials(batch, client, *window, progress=progress,
-                                               should_stop=should_stop, exclude_name=task['exclude'])
+                                               should_stop=should_stop,
+                                               **({} if custom else {'exclude_name': task['exclude']}))
             if result.get('stopped'):
                 return {'done': False, 'message': '查询已暂停'}
-        seen = history.ids(task['drama'])
+        seen = set() if include_previously_downloaded else history.ids(task['drama'])
         queued_ids = set(queued_ids)
         batch.state['scheduled_sources'] = [s['video_id'] for s in batch.state['sources']
             if s.get('source_material_id') and s['source_material_id'] not in seen
             and s['video_id'] not in queued_ids
-            and not name_is_excluded(s['name'], task['exclude'])]
+            and not filters.reason(s['name'])]
         batch.save()
     selected = batch.state['scheduled_sources']
     if not selected:

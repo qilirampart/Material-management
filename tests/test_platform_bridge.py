@@ -1,4 +1,5 @@
 import json
+import subprocess
 import unittest
 
 from src.platform_bridge import (
@@ -11,6 +12,42 @@ from src.platform_bridge import (
 
 
 class PlatformBridgeTests(unittest.TestCase):
+    def test_business_line_fill_requires_platform_option_and_verified_selection(self):
+        scripts = [build_upload_form_script(director='测试', drama_name='一剧',
+                   drama_platform_id='4100', file_count=1, request_file_dialog=False,
+                   business_line=line) for line in ('', 'cltplay')]
+        code = r"""
+          let radioClicks=0, offered=false, accept=true;
+          const selected={bookIdSelect:['4100']};
+          const option={value:'cltplay'};
+          const radio={checked:false,value:'specified',dispatchEvent(){},
+            nextElementSibling:{matches:()=>true,click(){radioClicks++;radio.checked=true;}}};
+          const doc={querySelectorAll:s=>s.includes('usablePlineFormMode')?[radio]:
+              ['原创','短剧','play','-1','1'].map(value=>({value,checked:true})),
+            querySelector:s=>s==='#sourceType'?{value:'video'}:s.includes('usablePlineFormMode')?radio:
+              s.includes('usablePlineFormSelect')?{options:offered?[option]:[]}:{}};
+          const win={getComputedStyle:()=>({display:'block'}),formSelects:{render(){},
+            value(name, v){if(v==='val')return selected[name]||[];
+              if(name!=='usablePlineFormSelect'||accept)selected[name]=v;}}};
+          const frame={src:'https://market.wuread.cn/material_add',contentDocument:doc,contentWindow:win};
+          const parent={src:'https://market.wuread.cn/market-admin/material/material',
+                        contentDocument:{querySelectorAll:()=>[frame]}};
+          const document={querySelectorAll:()=>[parent]};
+        """ + 'const scripts=' + json.dumps(scripts) + r""";
+          const original=eval(scripts[0]), unavailable=eval(scripts[1]);
+          offered=true;accept=false;const ignored=eval(scripts[1]);
+          accept=true;const set=eval(scripts[1]);
+          console.log(JSON.stringify({original,unavailable,ignored,set,radioClicks,selected}));
+        """
+        result = subprocess.run(['node', '-e', code], capture_output=True, encoding='utf-8', check=True)
+        data = json.loads(result.stdout)
+        self.assertTrue(data['original']['ok'])
+        self.assertIn('未提供', data['unavailable']['message'])
+        self.assertIn('未设置成功', data['ignored']['message'])
+        self.assertTrue(data['set']['ok'])
+        self.assertEqual(data['radioClicks'], 1)
+        self.assertEqual(data['selected']['usablePlineFormSelect'], ['cltplay'])
+
     def test_recreation_departments_do_not_change_original_workflow(self):
         recreation = build_upload_form_script(director='王俨', drama_name='测试剧',
             drama_platform_id='4100', file_count=1, departments=['客户端二组'])

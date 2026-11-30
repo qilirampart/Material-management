@@ -1048,6 +1048,7 @@ class PlatformPage(QWidget):
             file_count=len(batch['items']),
             request_file_dialog=False,
             departments=self.upload_departments,
+            business_line=getattr(self, 'upload_business_line', '') if self.workflow == 'recreation' else '',
         )
         if self.browser:
             self.browser.page().runJavaScript(

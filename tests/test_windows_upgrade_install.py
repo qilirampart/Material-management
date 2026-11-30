@@ -31,6 +31,9 @@ class WindowsUpgradeInstallerTests(unittest.TestCase):
     def test_ci_checks_cover_install_and_user_data_preservation(self):
         workflow=Path('.github/workflows/desktop-release.yml').read_text(encoding='utf-8')
         self.assertIn('verify_windows_upgrade.py',workflow)
+        self.assertIn('gh release download',workflow)
+        self.assertIn('--previous-installer $previous[0].FullName',workflow)
+        self.assertIn('--installer "release/DianzhongMaterialAssistant-Setup-',workflow)
         script=Path('scripts/verify_windows_upgrade.py').read_text(encoding='utf-8')
         self.assertIn('obsolete-runtime-file.pyd',script)
         self.assertIn('numpy',script)

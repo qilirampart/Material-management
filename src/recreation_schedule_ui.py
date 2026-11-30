@@ -12,6 +12,7 @@ from src.micro_settings import MicroSettings
 from src.recreation import RecreationBatch
 from src.recreation_platform import PlatformMaterialClient, RecreationStopped
 from src.recreation_schedule import DownloadHistory, InvalidSchedule, ScheduleStore, due_window, make_schedule, run_schedule
+from src.material_name_filter import DEFAULT_INCLUDE_NAME
 from src.micro_presets import RECOMMENDED, RECOMMENDED_NAME, preset_references
 from src.ui_design import Background, btn, label
 
@@ -31,6 +32,11 @@ class ScheduleDialog(QDialog):
         self.when.setTime(QTime.fromString((task or {}).get('at','18:00'), 'HH:mm'))
         self.drama = QLineEdit((task or {}).get('drama',''))
         self.exclude = QLineEdit((task or {}).get('exclude','小方块'))
+        self.custom_filter = QCheckBox('自定义名称筛选')
+        self.custom_filter.setChecked('include' in (task or {}))
+        self.include = QLineEdit((task or {}).get('include', DEFAULT_INCLUDE_NAME))
+        self.include.setPlaceholderText('留空不限制；多个关键词用逗号或分号')
+        self.exclude.setToolTip('开启自定义筛选后，多个排除词可用逗号或分号分隔。')
         self.uploader = QLineEdit()
         self.uploader.setPlaceholderText('例如 PSK')
         self.count = QSpinBox()
@@ -53,6 +59,8 @@ class ScheduleDialog(QDialog):
         form.addRow(self.enabled)
         form.addRow('剧目 ID', self.drama)
         form.addRow('每天', self.when)
+        form.addRow(self.custom_filter)
+        form.addRow('包含名称', self.include)
         form.addRow('排除名称含', self.exclude)
         form.addRow('下载后', self.mode)
         form.addRow('上传人缩写', self.uploader)
@@ -74,9 +82,12 @@ class ScheduleDialog(QDialog):
         buttons.rejected.connect(self.reject)
         form.addRow(buttons)
         self.mode.currentIndexChanged.connect(self.update_fields)
+        self.custom_filter.toggled.connect(self.include.setEnabled)
+        self.include.setEnabled(self.custom_filter.isChecked())
         self.update_fields()
         if (task or {}).get('pending'):
-            for widget in (self.drama,self.when,self.exclude,self.mode,self.uploader,self.count,self.template_settings):
+            for widget in (self.drama,self.when,self.custom_filter,self.include,self.exclude,self.mode,
+                           self.uploader,self.count,self.template_settings):
                 widget.setEnabled(False)
             self.error.setText('本轮未结束，参数已锁定。可启用后继续，或先结束本轮。')
             discard = buttons.addButton('结束本轮', QDialogButtonBox.ActionRole)
@@ -131,7 +142,8 @@ class ScheduleDialog(QDialog):
             if self.mode.currentData() == 'micro' and any(not x['exists'] for x in preset_references(values)):
                 raise ValueError('创新模板有资源已移动，请先重新选择文件')
             task = make_schedule(self.drama.text(), self.when.time().toString('HH:mm'),self.exclude.text(),
-                self.mode.currentData(), self.uploader.text(),self.count.value(),values,datetime.now())
+                self.mode.currentData(), self.uploader.text(),self.count.value(),values,datetime.now(),
+                include=self.include.text() if self.custom_filter.isChecked() else None)
         except (OSError, ValueError) as exc:
             self.error.setText(str(exc))
             return
@@ -248,6 +260,7 @@ class ScheduleController(QObject):
                 return
             port = owner.platform.internal_browser_debug_port
             url = owner.platform.config.get('platform_url') or owner.platform.address.text()
+            prefetch = owner.platform.config.get('recreation_prefetch') is True
             folders = tuple(owner.workspace.folders)
             queued = tuple((job['folder'],tuple(job['identities'])) for job in owner.workspace.queue)
             new_batch = not task['pending']
@@ -273,7 +286,7 @@ class ScheduleController(QObject):
             def work():
                 ws = find_page_ws_url(url,port,target_id=target)
                 stopped = self.stop_event.is_set
-                client = PlatformMaterialClient(ws,should_stop=stopped)
+                client = PlatformMaterialClient(ws, should_stop=stopped, prefetch_next=prefetch)
                 self.history.sync_batches(folders)
                 try:
                     client.ensure_ready()

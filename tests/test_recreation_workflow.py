@@ -3,7 +3,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QMessageBox
@@ -13,6 +13,66 @@ from src.media import run
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_business_line_persists_alongside_director_and_can_be_cleared(self):
+        from src.upload import load_upload_preferences, remember_default_director
+        with tempfile.TemporaryDirectory() as folder:
+            page = self.page(folder)
+            prefs = Path(folder) / 'upload-test.json'
+            page.platform.preferences_path = prefs
+            self.assertEqual(page.business_line.currentData(), '')
+            page.business_line.setCurrentIndex(page.business_line.findData('cltplay'))
+            remember_default_director(prefs, '测试编导')
+            self.assertEqual(load_upload_preferences(prefs)['business_line'], 'cltplay')
+            page.business_line.setCurrentIndex(0)
+            self.assertEqual(load_upload_preferences(prefs)['business_line'], '')
+            self.assertEqual(load_upload_preferences(prefs)['default_director'], '测试编导')
+            page.close()
+
+    def test_upload_review_keeps_remaining_queue_and_does_not_resend(self):
+        from src.recreation_upload import record_upload
+        with tempfile.TemporaryDirectory() as folder:
+            page = self.page(folder)
+            first_batch, second_batch = page.workspace.create('4100-首批\n4200-下一批')
+            first = {'number':1, 'folder':str(first_batch.folder), 'drama_id':'4100',
+                     'drama':'首批', 'outputs':[{'path':'first.mp4'}]}
+            second = {'number':2, 'folder':str(second_batch.folder), 'drama_id':'4200',
+                      'drama':'下一批', 'outputs':[{'path':'second.mp4'}]}
+            page.upload_groups = [first,second]
+            page.upload_needs_review = True
+            record_upload(first, 'timeout', 'review', names=['exact.mp4'])
+            snapshot = page.active_upload_review(first)
+            self.assertEqual(snapshot['names'], ['exact.mp4'])
+            with patch.object(page,'continue_upload') as resend:
+                page.finish_upload_review(first, snapshot)
+                resend.assert_not_called()
+            self.assertEqual(page.upload_groups,[second])
+            self.assertFalse(page.upload_needs_review)
+            self.assertTrue(page.next_upload_button.isEnabled())
+            entry = RecreationBatch.load(first_batch.folder).state['uploads'][0]
+            self.assertEqual(entry['status'],'uploaded')
+            self.assertEqual(entry['platform_names'],{'first.mp4':'exact.mp4'})
+            page.close()
+    def test_stage_hints_only_invite_next_step_when_there_is_something_to_process(self):
+        with tempfile.TemporaryDirectory() as folder:
+            page = self.page(folder)
+            page.task_notice = Mock()
+            with patch.object(page, '_sync_collection_state', return_value=True):
+                page.collection_result({'count': 2})
+                self.assertIn('下一步', page.message.text())
+                self.assertIn('下载', page.task_notice.call_args.args[2])
+                page.task_notice.reset_mock()
+                page.collection_result({'count': 0})
+                page.task_notice.assert_not_called()
+                self.assertNotIn('可以下载', page.message.text())
+                page.collection_result({'completed': 2, 'failed': 0, 'skipped': 0})
+                self.assertIn('导入改 MD5', page.task_notice.call_args.args[2])
+                page.collection_result({'completed': 0, 'failed': 2, 'skipped': 0})
+                self.assertIn('重试', page.task_notice.call_args.args[2])
+                self.assertNotIn('导入改 MD5', page.task_notice.call_args.args[2])
+            page.md5.show_result({'outputs': [{'path': str(Path(folder)/'result.mp4')}],
+                                  'failed': [], 'stopped': False})
+            self.assertIn('自动上传', page.md5.status.text())
+            page.close()
     def test_queue_keeps_failed_id_for_next_resume_without_blocking_other_batches(self):
         with tempfile.TemporaryDirectory() as folder:
             page = self.page(folder)
@@ -145,6 +205,31 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(page.upload_groups[0]['drama'], '既有批次')
             page.close()
 
+    def test_round_summary_groups_by_drama_and_replaces_outcome_of_retried_batch(self):
+        with tempfile.TemporaryDirectory() as folder:
+            page = self.page(folder)
+            first = {'number': 1, 'drama_id': '4100', 'drama': '同名剧',
+                     'outputs': [{'path': 'a.mp4'}, {'path': 'b.mp4'}]}
+            second = {'number': 2, 'drama_id': '4200', 'drama': '同名剧',
+                      'outputs': [{'path': 'c.mp4'}]}
+            page.upload_busy = True
+            page.upload_groups = [first, second]
+            page.upload_failed('上传前断开，未启动')
+            self.assertIn('同名剧（4100）｜未能启动 2 条', page.upload_round_summary())
+            page.current_upload = first
+            with patch('src.recreation_workflow.record_upload'):
+                page.upload_completed({'uploaded': 2, 'stopped': False})
+                page.current_upload = second
+                page.upload_completed({'uploaded': 1, 'submitted': True, 'form_closed': True})
+            self.assertIn('同名剧（4100）｜已上传待提交 2 条',page.upload_round_summary())
+            self.assertIn('同名剧（4200）｜已提交审核 1 条',page.upload_round_summary())
+            self.assertNotIn('未能启动',page.upload_round_summary())
+            page.record_upload_summary({'number': 3, 'drama_id': '4200', 'drama': '改名后'}, 'submitted', 4)
+            self.assertIn('同名剧（4200）｜已提交审核 5 条',page.upload_round_summary())
+            self.assertNotIn('改名后',page.upload_round_summary())
+            self.assertTrue(page.upload_summary_button.isEnabled())
+            page.close()
+
     def test_upload_does_not_advance_when_success_cannot_be_saved(self):
         with tempfile.TemporaryDirectory() as folder:
             page = self.page(folder)
@@ -191,7 +276,7 @@ class WorkflowTests(unittest.TestCase):
                 actual.append(list(names))
                 return {'uploaded': len(names), 'stopped': False}
             with patch('src.recreation_workflow.find_page_ws_url', return_value='ws://test'), \
-                    patch('src.recreation_workflow.evaluate_edge_page', return_value={'no_form': True}), \
+                    patch('src.recreation_workflow.read_upload_state', return_value={'no_form': True}), \
                     patch.object(page.platform, 'prepare_upload', side_effect=stage), \
                     patch('src.recreation_workflow.upload_files', side_effect=send):
                 for number, size in enumerate((50, 50, 1), 1):
@@ -271,7 +356,7 @@ class WorkflowTests(unittest.TestCase):
                         raise OSError('disk')
                     return save_record(group,attempt,status,*a,**kw)
                 with patch('src.recreation_workflow.find_page_ws_url',return_value='ws://test'), \
-                     patch('src.recreation_workflow.evaluate_edge_page',return_value={'no_form':True}), \
+                     patch('src.recreation_workflow.read_upload_state',return_value={'no_form':True}), \
                      patch.object(page.platform,'prepare_upload',side_effect=stage), \
                      patch('src.recreation_workflow.upload_files',side_effect=send), \
                      patch('src.recreation_workflow.record_upload',side_effect=record), \
@@ -290,15 +375,18 @@ class WorkflowTests(unittest.TestCase):
                 if first_result=='confirmed':
                     self.assertEqual(page.task_notice.call_count,1)
                     self.assertIn('51 条',page.task_notice.call_args.args[2])
+                    self.assertIn('测试剧（4100）｜已提交审核 51 条',page.upload_round_summary())
                     self.assertEqual([x['uploaded'] for x in entries()],[50,1])
                     self.assertTrue(all(x['submitted'] for x in entries()))
                     self.assertEqual(page.submit_mode.currentData(),'manual')
                     self.assertFalse(page.upload_groups)
                 elif first_result=='close_failed':
                     self.assertTrue(entries()[0]['submitted'])
+                    self.assertIn('已提交审核 50 条',page.upload_round_summary())
                     self.assertEqual([g['number'] for g in page.upload_groups],[2])
                 else:
                     self.assertEqual(entries()[0]['status'],'submission_review')
+                    self.assertIn('待核对 50 条',page.upload_round_summary())
                     self.assertFalse(page.next_upload_button.isEnabled())
                 page.platform.browser=None
                 page.close()
@@ -419,6 +507,7 @@ class WorkflowTests(unittest.TestCase):
             group = {'folder': str(page.batch.folder), 'drama_id': '4100', 'drama': '测试剧', 'outputs': [output]}
             page.current_upload, page.upload_groups = group, [group]
             page.upload_completed({'uploaded': 1, 'stopped': False})
+            self.assertIn('测试剧（4100）｜已上传待提交 1 条',page.upload_round_summary())
             self.assertEqual(RecreationBatch.load(page.batch.folder).state['uploads'][0]['submitted'], False)
             self.assertEqual(page.catalog, [])
             page.output_state.setCurrentIndex(page.output_state.findData('uploaded'))
@@ -467,7 +556,7 @@ class WorkflowTests(unittest.TestCase):
             page.platform.browser.page.return_value.devToolsId.return_value = 'target'
             page.upload_groups = [{'folder': folder, 'drama_id': '4100', 'drama': '测试剧', 'outputs': []}]
             with patch('src.recreation_workflow.find_page_ws_url', return_value='ws://test'), \
-                 patch('src.recreation_workflow.evaluate_edge_page', return_value={'unsaved': True}), \
+                 patch('src.recreation_workflow.read_upload_state', return_value={'unsaved': True}), \
                  patch.object(page.platform, 'fill_platform_form') as fill:
                 page.continue_upload()
                 deadline = time.monotonic()+5

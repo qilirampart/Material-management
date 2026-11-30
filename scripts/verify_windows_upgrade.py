@@ -1,7 +1,7 @@
-"""Install into an isolated obsolete-runtime fixture, then run the installed app.
+"""Upgrade an isolated Windows install, then run the installed app.
 
-Compile installer.iss with /DUpgradeTestBuild: no shortcuts/uninstall registry
-are changed. Only temporary files created by this script are removed.
+Use real installers only on a disposable runner. Local fixture runs can use a
+package compiled with /DUpgradeTestBuild to avoid installation registry writes.
 """
 import argparse
 import json
@@ -21,7 +21,7 @@ def assert_obsolete_runtime_removed(internal):
             raise RuntimeError('Obsolete dependency survived upgrade: '+name)
 
 
-def verify(installer, evidence):
+def verify(installer, evidence, previous_installer=None):
     installer=Path(installer).resolve()
     evidence=Path(evidence).resolve(); evidence.mkdir(parents=True,exist_ok=True)
     if os.name != 'nt':
@@ -29,6 +29,14 @@ def verify(installer, evidence):
     with tempfile.TemporaryDirectory(prefix='upgrade-check-',dir=evidence) as temporary:
         root=Path(temporary).resolve(); app=root/'app'; internal=app/'_internal'
         assert app.is_relative_to(root) and root.is_relative_to(evidence)
+        flags={'creationflags':subprocess.CREATE_NO_WINDOW}
+        install_args=['/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOICONS','/TASKS=',f'/DIR={app}']
+        if previous_installer:
+            previous=Path(previous_installer).resolve(strict=True)
+            subprocess.run([str(previous),*install_args,f'/LOG={evidence/"previous-install.log"}'],
+                           check=True,timeout=240,**flags)
+            if not (app/'素材投放助手.exe').is_file() or not internal.is_dir():
+                raise RuntimeError('Previous Windows installer did not populate the isolated app directory')
         for name in OBSOLETE_RUNTIME_FILES:
             path=internal/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(b'obsolete')
         preserved_user_files={}
@@ -39,9 +47,7 @@ def verify(installer, evidence):
             path=app/name;path.parent.mkdir(parents=True,exist_ok=True)
             content=b'user-data-must-survive';path.write_bytes(content)
             preserved_user_files[name]=content
-        flags={'creationflags':subprocess.CREATE_NO_WINDOW}
-        subprocess.run([str(installer),'/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',
-            '/NOICONS','/TASKS=',f'/DIR={app}',f'/LOG={evidence/"install.log"}'],
+        subprocess.run([str(installer),*install_args,f'/LOG={evidence/"install.log"}'],
             check=True,timeout=240,**flags)
         assert_obsolete_runtime_removed(internal)
         for name,content in preserved_user_files.items():
@@ -64,6 +70,8 @@ def verify(installer, evidence):
             if file.suffix in {'.json','.png'}:shutil.copy2(file,evidence/file.name)
         result={'ok':True,'obsolete_runtime_removed':True,'preserved_user_files':list(preserved_user_files),
                 'installed_app_smoke_ok':True}
+        if previous_installer:
+            result.update(previous_installer=previous.name, candidate_installer=installer.name)
         (evidence/'upgrade-result.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')
     return result
 
@@ -72,5 +80,6 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--installer',required=True,type=Path)
     parser.add_argument('--evidence',required=True,type=Path)
+    parser.add_argument('--previous-installer',type=Path)
     args=parser.parse_args()
-    print(json.dumps(verify(args.installer,args.evidence),ensure_ascii=False))
+    print(json.dumps(verify(args.installer,args.evidence,args.previous_installer),ensure_ascii=False))

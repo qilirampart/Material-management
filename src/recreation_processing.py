@@ -267,9 +267,18 @@ class ProcessingWorkbench(QWidget):
         lanes, approved_download, budget = 1, None, {}
         download = self.owner.legacy_download_active
         if self.mode=='md5':
+            during_upload = self.owner.only_manual_upload_active()
+            if during_upload and self.owner.md5_upload_overlap_conflict(items):
+                self.status.setText('智投正在上传。只可处理不同剧目的其他批次，请取消勾选冲突素材。')
+                return
             budget=per_input_budget(items,options)
             same_batch = len({item['batch_folder'] for item in items}) < len(items)
-            requested=2 if self.owner.speed_config.get('md5_lanes')==2 and same_batch and not sample else 1
+            requested=2 if not during_upload and self.owner.speed_config.get('md5_lanes')==2 and same_batch and not sample else 1
+            if during_upload:
+                issue = resource_issue(budget, 1, downloading=True)
+                if issue:
+                    self.status.setText('暂不能在上传时改 MD5：'+issue+'。请等上传完成。')
+                    return
             current_generation = self.owner.legacy_download_generation
             issue=resource_issue(budget,requested,downloading=download.is_set()) if requested==2 or download.is_set() else ''
             if requested==1 and issue:
@@ -420,6 +429,8 @@ class ProcessingWorkbench(QWidget):
         self.failure_button.setEnabled(False)
         self.retry_button.setEnabled(False)
         self.bar.setRange(0, 0)
+        if self.mode == 'md5' and during_upload:
+            self.status.setText('智投正在上传另一部剧；本轮改 MD5 使用单路。')
         task.start()
 
     def parallel_folder(self, sources, destination, options, kwargs, frozen, download, consent, budget, progress):
@@ -511,8 +522,14 @@ class ProcessingWorkbench(QWidget):
             recent = merged
         self.failures = list(recent.values())
         self.last_stop_reason = (result.get('stop_reason') or '已停止') if result['stopped'] else ''
-        self.status.setText(f"已入库 {len(result['outputs'])} 个 · 待处理失败 {len(self.failures)} 个"
-                            + (' · ' + self.last_stop_reason if self.last_stop_reason else ''))
+        detail = (f"已入库 {len(result['outputs'])} 个 · 待处理失败 {len(self.failures)} 个"
+                  + (' · ' + self.last_stop_reason if self.last_stop_reason else ''))
+        if not result['stopped']:
+            if result['outputs']:
+                detail += '。下一步：在「自动上传」页核对并选择成品。'
+            if self.failures:
+                detail += ' 失败项可查看明细后再重试。'
+        self.status.setText(detail)
         if not self.stop_event.is_set():
             self.owner.task_notice(2 if self.mode=='md5' else 3,
                 ('改 MD5' if self.mode=='md5' else '微创新')+('待处理' if result['stopped'] else '本轮结束'),

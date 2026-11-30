@@ -11,9 +11,9 @@ class SubmitNotStarted(RecreationPlatformError):
     """The platform was inspected, but the final confirmation was not clicked."""
 
 
-def submit_script(step, attempt, names=(), drama_id='', director=''):
+def submit_script(step, attempt, names=(), drama_id='', director='', *, business_line=''):
     payload = json.dumps({'step':step,'attempt':attempt,'names':list(names),'drama':str(drama_id),
-                          'director':director},ensure_ascii=False)
+                          'director':director,'businessLine':business_line},ensure_ascii=False)
     return r"""(() => {
       const args=__PAYLOAD__, same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
       if(location.origin!=='https://market.wuread.cn')return {error:'当前地址不是已核验的智投站点'};
@@ -57,6 +57,8 @@ def submit_script(step, attempt, names=(), drama_id='', director=''):
         return {error:'平台没有可确认的新增视频表单'};
       if(!same(field('bookIdSelect'),[args.drama])||!same(field('deptSelect'),['客户端二组'])||
          !same(field('directorSelect'),[args.director]))return {error:'剧目、编导或可见范围不匹配'};
+      if(args.businessLine&&(doc.querySelector('input[name="usablePlineFormMode"]:checked')?.value!=='specified'||
+         !same(field('usablePlineFormSelect'),[args.businessLine])))return {error:'可用业务线与本批设置不一致'};
       const videos=manager.uploadVideoFiles||[], paths=videos.map(x=>String(x.path||'')).sort();
       const filename=x=>String(x.fileName||x.name||'').replace(/\.mp4$/i,'');
       const filenames=videos.map(filename).sort();
@@ -101,14 +103,16 @@ def submit_script(step, attempt, names=(), drama_id='', director=''):
     })()""".replace('__PAYLOAD__',payload)
 
 
-def submit_uploaded_batch(ws_url, attempt, names, drama_id, director='', *, should_stop=None, timeout=120):
+def submit_uploaded_batch(ws_url, attempt, names, drama_id, director='', *, should_stop=None, timeout=120,
+                          business_line=''):
     if should_stop and should_stop():
         return None
     if not names or len(names) != len(set(names)):
         raise SubmitNotStarted('提交名单为空或包含重名文件，未提交')
 
     def evaluate(step):
-        result = evaluate_edge_page(ws_url, submit_script(step,attempt,names,drama_id,director))
+        result = evaluate_edge_page(ws_url, submit_script(step,attempt,names,drama_id,director,
+                                                         business_line=business_line))
         if not isinstance(result,dict):
             raise RecreationPlatformError('无法确认智投提交状态，结果待核对')
         return result

@@ -352,6 +352,7 @@ class RecreationPage(QWidget):
             return
         port = self.platform.internal_browser_debug_port
         url = self.platform.config.get('platform_url') or self.platform.address.text()
+        prefetch = operation == 'download' and self.platform.config.get('recreation_prefetch') is True
         folder = self.batch.folder
         self.collection_stop.clear()
         task = None
@@ -363,7 +364,7 @@ class RecreationPage(QWidget):
             try:
                 ws_url = find_page_ws_url(url, port, target_id=target_id)
                 client = PlatformMaterialClient(ws_url, should_stop=self.collection_stop.is_set,
-                                                on_wait=task.progress.emit)
+                                                on_wait=task.progress.emit, prefetch_next=prefetch)
                 client.ensure_ready()
             except RecreationStopped:
                 return {'completed': 0, 'failed': 0, 'skipped': 0, 'stopped': True}

@@ -5,7 +5,7 @@ from datetime import date
 from uuid import uuid4
 from collections import defaultdict
 from pathlib import Path
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, QSignalBlocker
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QListWidget,
     QListWidgetItem, QDialog, QPlainTextEdit, QDialogButtonBox, QFileDialog,
     QComboBox, QTableWidgetItem, QMessageBox, QFormLayout, QLineEdit, QInputDialog)
@@ -14,16 +14,19 @@ from src.recreation_workspace import RecreationWorkspace
 from src.recreation_cleanup_page import CleanupPage
 from src.recreation_processing import ProcessingWorkbench
 from src.recreation_schedule_ui import ScheduleController
+from src.recreation_bulk_ui import BulkController
 from src.recreation import RecreationBatch
 from src.recovery_dialog import RecoveryDialog
 from src.material_name_filter import NameFilter
 from src.recreation_platform import RecreationPlatformError
-from src.recreation_upload import upload_files, upload_script, record_upload, reconcile_upload, UploadNotStarted
+from src.recreation_upload import (upload_files, record_upload, reconcile_upload,
+    read_upload_state, matches_completed_upload, UploadNotStarted)
 from src.recreation_submit import submit_uploaded_batch, close_submission_receipt, SubmitNotStarted
 from src.ui_design import card, label, btn, Background
 from src.task_input import local_files_to_rows
-from src.upload import remember_default_director, recreation_upload_namespace, reserve_recreation_upload_sequences
-from src.edge_cdp import find_page_ws_url, evaluate_edge_page
+from src.upload import (PAID_SHORT_DRAMA_LINE, remember_business_line, remember_default_director,
+    recreation_upload_namespace, reserve_recreation_upload_sequences)
+from src.edge_cdp import find_page_ws_url
 
 
 class RecreationWorkflowPage(RecreationPage):
@@ -59,6 +62,7 @@ class RecreationWorkflowPage(RecreationPage):
         self.auto_upload_pending = False
         self.current_upload = None
         self.upload_attempt = None
+        self.upload_transfer_active = False
         self.upload_needs_review = False
         self.auto_continue_group = None
         self.upload_continue_timer = QTimer(self)
@@ -66,6 +70,7 @@ class RecreationWorkflowPage(RecreationPage):
         self.upload_continue_timer.timeout.connect(self.resume_auto_upload)
         self.upload_total = 0
         self.upload_run_submitted = 0
+        self.upload_round_results = {}
         self.upload_round_id = ''
         collect, old_outputs = self.tabs.widget(0), self.tabs.widget(1)
         while self.tabs.count():
@@ -85,6 +90,7 @@ class RecreationWorkflowPage(RecreationPage):
         sidebar, left = card('下载批次')
         sidebar.setFixedWidth(260)
         left.addWidget(btn('+ 批量导入剧目 ID', self.new_batches, True))
+        self.bulk = BulkController(self, left)
         left.addWidget(btn('导入批次文件…', self.import_batch_files))
         left.addWidget(btn('打开历史批次…', self.open_batch))
         self.batch_search = QLineEdit()
@@ -175,6 +181,14 @@ class RecreationWorkflowPage(RecreationPage):
         fields.addRow('编导', director_row)
         fields.addRow('上传人缩写', self.platform.uploader_initials)
         fields.addRow('可见范围', label('客户端二组'))
+        self.business_line = QComboBox()
+        self.business_line.addItem('保持智投原设置', '')
+        self.business_line.addItem('指定 · 客户端-付费短剧', PAID_SHORT_DRAMA_LINE)
+        self.business_line.setCurrentIndex(max(0, self.business_line.findData(
+            self.platform.upload_preferences.get('business_line', ''))))
+        self.business_line.setToolTip('选择后保存在本机，下次自动复用；与可见范围分别设置。')
+        self.business_line.currentIndexChanged.connect(self.save_business_line)
+        fields.addRow('可用业务线', self.business_line)
         self.submit_mode = QComboBox()
         self.submit_mode.addItem('手动提交（默认）', 'manual')
         self.submit_mode.addItem('本轮自动提交审核', 'auto')
@@ -184,6 +198,9 @@ class RecreationWorkflowPage(RecreationPage):
         self.submit_hint.setWordWrap(True)
         self.submit_mode.currentIndexChanged.connect(self.update_submit_hint)
         prep.addWidget(self.submit_hint)
+        self.upload_summary_button = btn('查看本轮按剧汇总…', self.show_upload_round_summary)
+        self.upload_summary_button.setEnabled(False)
+        prep.addWidget(self.upload_summary_button)
         prep.addStretch()
         self.upload_status = label('待开始 · 没有正在上传的文件')
         prep.addWidget(self.upload_status)
@@ -201,6 +218,9 @@ class RecreationWorkflowPage(RecreationPage):
         self.next_upload_button.setEnabled(False)
         prep.addWidget(self.auto_button)
         prep.addWidget(self.next_upload_button)
+        self.review_batch_button = btn('核对本批，保留队列…', self.review_active_upload, True)
+        self.review_batch_button.hide()
+        prep.addWidget(self.review_batch_button)
         self.remove_upload_button = btn('移出选中文件', self.remove_queued_upload)
         self.cancel_upload_button = btn('结束队列…', self.cancel_upload_queue)
         queue_actions = QHBoxLayout()
@@ -276,6 +296,9 @@ class RecreationWorkflowPage(RecreationPage):
         schedule = getattr(self, 'schedule', None)
         if schedule and schedule.worker and schedule.worker.isRunning():
             tasks.append(schedule.worker)
+        bulk = getattr(self, 'bulk', None)
+        if bulk and bulk.worker and bulk.worker.isRunning():
+            tasks.append(bulk.worker)
         return tasks
 
     def own_work_in_progress(self):
@@ -283,6 +306,7 @@ class RecreationWorkflowPage(RecreationPage):
                 or getattr(self, 'cleanup_busy', False)
                 or getattr(getattr(self,'recovery_dialog',None),'busy',False)
                 or getattr(getattr(self,'schedule',None),'working',False)
+                or getattr(getattr(self,'bulk',None),'working',False)
                 or getattr(self, 'queue_running', False)
                 or any(getattr(getattr(self, n, None), 'busy', False) for n in ('md5', 'micro')))
 
@@ -312,12 +336,37 @@ class RecreationWorkflowPage(RecreationPage):
                 and all(task is self.md5.task for task in self.active_background_tasks()))
 
     def md5_start_blocked(self):
+        if self.only_manual_upload_active():
+            return False
         if self.own_work_in_progress():
             return True
         if not self.work_in_progress():
             return False
         return not (self.speed_config.get('md5_overlap') and
                     getattr(self,'only_legacy_download',lambda:False)())
+
+    def only_manual_upload_active(self):
+        group = self.current_upload
+        return bool(self.speed_config.get('md5_upload_overlap') and self.upload_busy
+                    and self.upload_transfer_active and self.upload_attempt and group
+                    and not group.get('auto_submit') and not self.upload_needs_review
+                    and self.upload_task and self.upload_task.isRunning()
+                    and not self.md5.busy and not self.micro.busy and not self.collection_busy
+                    and not self.queue_running and not getattr(self, 'cleanup_busy', False) and not self.recovery_dialog
+                    and not self.schedule.working and not self.bulk.working
+                    and not getattr(self, 'external_work_in_progress', lambda: False)()
+                    and all(task is self.upload_task for task in self.active_background_tasks()))
+
+    def md5_upload_overlap_conflict(self, items):
+        group = self.current_upload
+        if not group:
+            return True
+        try:
+            protected = Path(group['folder']).resolve()
+            return any(not item.get('drama_id') or str(item['drama_id']) == str(group['drama_id'])
+                       or Path(item['batch_folder']).resolve() == protected for item in items)
+        except (KeyError, ValueError, OSError, RuntimeError):
+            return True
 
     def restore_last_batch(self):
         folder = self.workspace.last_batch
@@ -646,6 +695,9 @@ class RecreationWorkflowPage(RecreationPage):
                 self.collection_status.setText('下载队列已完成' if not self.queue_skipped else '队列已处理，已跳过不可用批次')
             if not self.queue_stopped:
                 detail = f'完成 {self.queue_completed} 条 · 失败 {self.queue_failed} 条。{self.collection_status.text()}'
+                if self.queue_completed:
+                    detail += '。下一步：打开对应批次，勾选已下载素材后导入改 MD5 或微创新。'
+                self.message.setText(detail)
                 self.task_notice(1, '智投下载队列结束', detail, attention=bool(self.workspace.queue))
             self.refresh_batch_list()
             self.task_finished.emit()
@@ -716,13 +768,27 @@ class RecreationWorkflowPage(RecreationPage):
             self.queue_failed += result.get('failed', 0)
             self.queue_remaining_ids = result.get('remaining_ids')
             self.queue_pause_reason = result.get('pause_reason', '')
+        elif 'count' in result and not result.get('stopped'):
+            count = result['count']
+            if count:
+                detail = f'已找到 {count} 条素材。下一步：勾选要下载的素材，或下载全部待下载项。'
+                self.message.setText(detail)
+                self.task_notice(1, '智投查询结束', detail)
+            else:
+                self.message.setText('未找到符合条件的素材。可以调整日期或名称筛选后重新查询。')
         elif 'completed' in result and not self.pending_import:
             reason=result.get('pause_reason','')
             if reason:
                 self.task_notice(1,'智投下载待处理',self.message.text(),
                                  key=f'download:{result.get("folder","")}:{reason}',attention=True)
             elif not result.get('stopped'):
-                self.task_notice(1,'智投下载结束',self.message.text(),attention=bool(result.get('failed')))
+                detail = self.message.text()
+                if result['completed'] or result['skipped']:
+                    detail += '。下一步：勾选已下载素材，点击「导入改 MD5」或「导入微创新」。'
+                elif result['failed']:
+                    detail += '。下一步：检查失败原因后重试下载。'
+                self.message.setText(detail)
+                self.task_notice(1,'智投下载结束',detail,attention=bool(result['failed']))
         if self.pending_import and not result.get('stopped'):
             mode, folder, identities = self.pending_import
             self.complete_processing_import(mode, folder, identities)
@@ -1041,7 +1107,10 @@ class RecreationWorkflowPage(RecreationPage):
         if self.work_in_progress():
             return
         if self.upload_groups:
-            self.upload_status.setText('请先结束本轮队列，再核对上传结果')
+            if self.upload_needs_review:
+                self.review_active_upload()
+            else:
+                self.upload_status.setText('当前队列可继续；历史上传记录请在本轮完成后核对。')
             return
         selected = [self.catalog[row] for row in self.checked_rows(self.output_table)]
         states = {item['upload_state'] for item in selected}
@@ -1074,6 +1143,102 @@ class RecreationWorkflowPage(RecreationPage):
         self.refresh_outputs()
         self.upload_status.setText(f'已更新 {count} 条本地记录' + (f'；{failed} 条保存失败，仍待核对' if failed else ''))
 
+    def active_upload_review(self, group):
+        batch = RecreationBatch.load(group['folder'], recover_interrupted=False)
+        paths = [item['path'] for item in group['outputs']]
+        collisions = [entry for entry in batch.state.get('uploads', [])
+                      if entry.get('status') in ('review', 'submission_review')
+                      and set(paths).intersection(entry['files'])]
+        if len(collisions) != 1:
+            raise ValueError('找不到唯一的本批传输记录，无法确认。')
+        entry = collisions[0]
+        names = entry.get('platform_names') or {}
+        if entry.get('status') == 'submission_review':
+            raise ValueError('本批是审核提交待核对。请在智投查验审核结果，再结束队列并核对历史记录。')
+        if (entry.get('drama_id') != group['drama_id']
+                or entry.get('files') != paths or not entry.get('attempt_id') or set(names) != set(paths)
+                or not all(isinstance(n, str) and n for n in names.values())
+                or len(set(names.values())) != len(paths)):
+            raise ValueError('本批名单不完整，不能按“文件已上传”确认。')
+        return {'attempt': entry['attempt_id'], 'names': [names[path] for path in paths]}
+
+    def review_active_upload(self):
+        if self.work_in_progress() or not self.upload_groups or not self.upload_needs_review:
+            return
+        group = self.upload_groups[0]
+        try:
+            snapshot = self.active_upload_review(group)
+        except (OSError, ValueError) as exc:
+            self.upload_status.setText('不能继续本批：' + str(exc))
+            return
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle('核对本批上传')
+        dialog.setTextFormat(Qt.PlainText)
+        dialog.setText(f'{group["drama"]} · {len(snapshot["names"])} 条。核对不会重新上传，也不会提交。')
+        dialog.setDetailedText('\n'.join(snapshot['names']))
+        check = dialog.addButton('读取智投状态', QMessageBox.ActionRole)
+        confirm = dialog.addButton('已逐条核对，本批全部上传', QMessageBox.ActionRole)
+        cancel = dialog.addButton(QMessageBox.Cancel)
+        dialog.setDefaultButton(cancel)
+        dialog.exec()
+        choice = dialog.clickedButton()
+        if self.work_in_progress() or not self.upload_groups or self.upload_groups[0] is not group:
+            return
+        if choice is confirm:
+            if QMessageBox.question(self, '确认文件已上传', '仅当你已在智投逐条核对本批全部文件时继续。',
+                                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+                self.finish_upload_review(group, snapshot)
+            return
+        if choice is not check:
+            return
+        browser = self.platform.browser
+        target = browser.page().devToolsId() if browser is not None else ''
+        if not target:
+            self.upload_status.setText('请先打开智投并完成登录，原队列已保留。')
+            return
+        url = self.platform.address.text()
+        port = self.platform.internal_browser_debug_port
+        def work():
+            ws = find_page_ws_url(url, port, target_id=target)
+            return matches_completed_upload(read_upload_state(ws), snapshot['names'], group['drama_id'])
+        def checked(matched):
+            if matched:
+                self.finish_upload_review(group, snapshot)
+            else:
+                self.upload_status.setText('未确认本批全部上传。请在智投核对，原队列已保留。')
+        def finished():
+            self.upload_busy = False
+            self.refresh_upload_queue()
+            self.task_finished.emit()
+        self.upload_busy = True
+        self.upload_status.setText('正在读取智投状态，不会重新上传…')
+        self.refresh_upload_queue()
+        self.upload_task = Background(work, self)
+        self.upload_task.result.connect(checked)
+        self.upload_task.failed.connect(self.upload_status.setText)
+        self.upload_task.finished.connect(finished)
+        self.upload_task.start()
+
+    def finish_upload_review(self, group, snapshot):
+        if not self.upload_needs_review or not self.upload_groups or self.upload_groups[0] is not group:
+            return
+        try:
+            if self.active_upload_review(group) != snapshot:
+                raise ValueError('本批记录有变动，请重新核对。')
+            record_upload(group, snapshot['attempt'], 'uploaded', len(snapshot['names']))
+        except (OSError, ValueError) as exc:
+            self.upload_status.setText('未更新队列：' + str(exc))
+            return
+        self.upload_groups.pop(0)
+        self.upload_needs_review = False
+        self.record_upload_summary(group, 'uploaded', len(snapshot['names']))
+        self.refresh_outputs()
+        if not self.upload_groups:
+            self.submit_mode.setCurrentIndex(0)
+        self.refresh_upload_queue()
+        self.upload_status.setText('已确认本批全部上传。请先在智投处理当前表单，再继续下一批。'
+                                   if self.upload_groups else '已确认本批全部上传；提交状态请在智投核对。')
+
     def refresh_upload_queue(self):
         group = self.upload_groups[0] if self.upload_groups else None
         self.upload_batch_files.clear()
@@ -1090,9 +1255,12 @@ class RecreationWorkflowPage(RecreationPage):
         ready = bool(group) and not self.upload_busy and not self.upload_needs_review
         self.auto_button.setEnabled(not group and not self.upload_busy)
         self.submit_mode.setEnabled(not group and not self.upload_busy)
+        self.business_line.setEnabled(not group and not self.upload_busy)
         self.auto_button.setVisible(not group)
-        self.next_upload_button.setVisible(bool(group))
+        self.next_upload_button.setVisible(bool(group) and not self.upload_needs_review)
         self.next_upload_button.setEnabled(ready)
+        self.review_batch_button.setVisible(bool(group) and self.upload_needs_review)
+        self.review_batch_button.setEnabled(not self.upload_busy)
         if group and group.get('auto_submit'):
             text = '上传并提交本轮' if group.get('number',1)==1 else '继续自动提交'
         else:
@@ -1100,6 +1268,49 @@ class RecreationWorkflowPage(RecreationPage):
         self.next_upload_button.setText(text)
         self.remove_upload_button.setEnabled(ready)
         self.cancel_upload_button.setEnabled(bool(group) and not self.upload_busy)
+
+    def record_upload_summary(self, group, state, count):
+        if not group or not count:
+            return
+        identity = (str(group['drama_id']), group['drama'])
+        self.upload_round_results[group.get('number', id(group))] = (identity, state, count)
+        self.upload_summary_button.setEnabled(True)
+
+    def upload_round_summary(self):
+        by_drama = defaultdict(lambda: defaultdict(int))
+        names = {}
+        for (drama_id, drama), state, count in self.upload_round_results.values():
+            names.setdefault(drama_id, drama)
+            by_drama[drama_id][state] += count
+        labels = (('uploaded', '已上传待提交'), ('submitted', '已提交审核'),
+                  ('failed', '未能启动'), ('review', '待核对'))
+        lines = []
+        for drama_id, counts in by_drama.items():
+            columns = [f'{title} {counts[state]} 条' for state, title in labels if counts[state]]
+            lines.append(f'{names[drama_id]}（{drama_id}）｜' + ' · '.join(columns))
+        if any(counts['review'] for counts in by_drama.values()):
+            lines.append('\n待核对：请先到智投确认结果，不要直接重传。')
+        if any(counts['uploaded'] for counts in by_drama.values()):
+            lines.append('\n待提交：请到智投提交。手动在智投提交的结果不会自动更新到此汇总。')
+        if any(counts['failed'] for counts in by_drama.values()):
+            lines.append('\n未能启动：请处理上传页提示后继续。')
+        return '\n'.join(lines)
+
+    def show_upload_round_summary(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle('本轮上传 · 按剧汇总')
+        dialog.resize(630, 370)
+        box = QVBoxLayout(dialog)
+        box.addWidget(label('仅统计本轮已返回结果的批次；尚未处理的文件仍在待传队列。'))
+        results = QPlainTextEdit(self.upload_round_summary())
+        results.setReadOnly(True)
+        box.addWidget(results)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.button(QDialogButtonBox.Close).setText('关闭')
+        buttons.rejected.connect(dialog.reject)
+        box.addWidget(buttons)
+        dialog.exec()
+        dialog.deleteLater()
 
     def remove_queued_upload(self):
         if not self.upload_groups or self.upload_busy or self.upload_needs_review:
@@ -1163,6 +1374,7 @@ class RecreationWorkflowPage(RecreationPage):
                 return
             groups[(item['batch_folder'], drama['drama_platform_id'], drama['drama_name'])].append(item)
         uploader = self.platform.uploader_initials.text().strip()
+        business_line = self.business_line.currentData()
         directors = {key: self.resolve_upload_director(key[2], key[1]) for key in groups}
         if not uploader:
             self.message.setText('请填写右侧上传人缩写')
@@ -1179,6 +1391,7 @@ class RecreationWorkflowPage(RecreationPage):
                      for (drama_id,name,director),count in scope.items()]
             dialog = QMessageBox(QMessageBox.Question, '确认本轮自动提交',
                                  f'共 {len(selected)} 条、{len({k[1] for k in groups})} 部剧，可见范围为客户端二组。'
+                                 f'\n可用业务线：{self.business_line.currentText()}。'
                                  '\n本轮将逐批上传并正式提交审核。仅在确认回执后继续。',
                                  QMessageBox.Yes | QMessageBox.No,self)
             dialog.setTextFormat(Qt.PlainText)
@@ -1200,7 +1413,8 @@ class RecreationWorkflowPage(RecreationPage):
                 chunk = items[start:start+50]
                 queue.append({'folder': key[0], 'drama_id': key[1], 'drama': key[2],
                     'outputs': chunk, 'upload_date':today, 'number':len(queue)+1,
-                    'director':directors[key], 'uploader':uploader, 'auto_submit':auto})
+                    'director':directors[key], 'uploader':uploader, 'auto_submit':auto,
+                    'business_line': business_line})
         try:
             starts=reserve_recreation_upload_sequences(self.preferences_path.parent/'recreation-upload-sequences.sqlite3',
                 ((recreation_upload_namespace(g['drama'],g['uploader'],today),len(g['outputs'])) for g in queue),
@@ -1214,10 +1428,22 @@ class RecreationWorkflowPage(RecreationPage):
         self.upload_groups=queue
         self.upload_round_id=uuid4().hex
         self.upload_run_submitted=0
+        self.upload_round_results.clear()
+        self.upload_summary_button.setEnabled(False)
         self.upload_total = len(self.upload_groups)
         self.upload_status.setText('请核对本批名单后点击“上传并提交本轮”' if auto else
                                    '队列已建立，请核对本批名单后点击“上传本批”')
         self.refresh_upload_queue()
+
+    def save_business_line(self):
+        try:
+            self.platform.upload_preferences = remember_business_line(
+                self.platform.preferences_path, self.business_line.currentData())
+        except (OSError, ValueError):
+            with QSignalBlocker(self.business_line):
+                self.business_line.setCurrentIndex(max(0, self.business_line.findData(
+                    self.platform.upload_preferences.get('business_line', ''))))
+            self.upload_status.setText('可用业务线未保存；请检查本机设置目录的写入权限。')
 
     def historical_upload_names(self):
         for folder in self.workspace.folders:
@@ -1248,13 +1474,14 @@ class RecreationWorkflowPage(RecreationPage):
         url = self.platform.address.text()
         self.upload_busy = True
         self.upload_attempt = None
+        self.upload_transfer_active = False
         self.current_upload = None
         self.upload_stop_event.clear()
         self.upload_status.setText('正在检查平台表单，已有未提交内容时不会覆盖…')
         self.refresh_upload_queue()
         def check():
             ws = find_page_ws_url(url, port, target_id=target_id)
-            state = evaluate_edge_page(ws, upload_script())
+            state = read_upload_state(ws)
             if state.get('uploaded') or state.get('running') or state.get('unsaved') or state.get('selected'):
                 raise RecreationPlatformError('平台表单存在上传或未提交内容，请先手动处理当前表单；不会覆盖')
             if state.get('error'):
@@ -1308,6 +1535,7 @@ class RecreationWorkflowPage(RecreationPage):
         self.platform.uploader_initials.setText(group['uploader'])
         self.platform.upload_sequence_start = group.get('sequence_start', 1)
         self.platform.upload_sequence_date = group.get('upload_date')
+        self.platform.upload_business_line = group.get('business_line', '')
         self.auto_upload_pending = True
         if not self.platform.prepare_upload():
             self.upload_failed(self.platform.preview.text())
@@ -1348,11 +1576,13 @@ class RecreationWorkflowPage(RecreationPage):
         self.upload_attempt = attempt
         self.upload_status.setText('文件已选取，正在启动上传…')
         ws = self.upload_ws
+        business_line = group.get('business_line', '')
         task = None
         def transfer():
             try:
                 result = upload_files(ws, names, group['drama_id'],
-                    should_stop=self.upload_stop_event.is_set, progress=task.progress.emit)
+                    should_stop=self.upload_stop_event.is_set, progress=task.progress.emit,
+                    business_line=business_line)
             except UploadNotStarted as exc:
                 return {'stopped': True, 'message': str(exc)}
             if result.get('stopped') or not group.get('auto_submit'):
@@ -1369,7 +1599,7 @@ class RecreationWorkflowPage(RecreationPage):
             task.progress.emit({'phase':'submitting'})
             try:
                 receipt = submit_uploaded_batch(ws,attempt,names,group['drama_id'],group['director'],
-                                                 should_stop=self.upload_stop_event.is_set)
+                                                 should_stop=self.upload_stop_event.is_set, business_line=business_line)
             except SubmitNotStarted as exc:
                 return {**result,'submit_note':f'{exc}。请到智投人工处理当前表单。'}
             if receipt is None:
@@ -1388,6 +1618,7 @@ class RecreationWorkflowPage(RecreationPage):
         task = Background(transfer, self)
         self.upload_task = task
         def progress(state):
+            self.upload_transfer_active = bool(state.get('phase') != 'submitting' and state.get('running'))
             note = ('正在提交审核并等待智投回执…' if state.get('phase')=='submitting' else
                     f"成功 {state['uploaded']} / {len(names)} · 失败 {state['failed']}")
             self.message.setText(note)
@@ -1425,6 +1656,7 @@ class RecreationWorkflowPage(RecreationPage):
         if not group or not self.upload_groups or self.upload_groups[0] is not group:
             return
         self.upload_attempt = None
+        self.upload_transfer_active = False
         self.upload_busy = False
         self.current_upload = None
         try:
@@ -1435,6 +1667,7 @@ class RecreationWorkflowPage(RecreationPage):
             elif result.get('submitted'):
                 self.upload_groups.pop(0)
                 self.upload_run_submitted+=result['uploaded']
+                self.record_upload_summary(group, 'submitted', result['uploaded'])
                 self.message.setText(f"第 {group.get('number',1)} 批已提交审核 · {result['uploaded']} 条")
                 if not result.get('form_closed'):
                     self.message.setText(self.message.text()+'；请关闭智投回执后再继续')
@@ -1444,15 +1677,20 @@ class RecreationWorkflowPage(RecreationPage):
                 elif self.upload_groups:
                     self.message.setText(self.message.text()+'；后续批次已暂停')
                 else:
-                    self.task_notice(4,'自动提交审核本轮结束',f'本轮已提交审核 {self.upload_run_submitted} 条')
+                    self.task_notice(4,'自动提交审核本轮结束',
+                        f'本轮已提交审核 {self.upload_run_submitted} 条；可在上传页点击「查看本轮按剧汇总」。')
             else:
                 record_upload(group, attempt, 'uploaded', result['uploaded'])
                 self.upload_groups.pop(0)
+                self.record_upload_summary(group, 'uploaded', result['uploaded'])
                 self.message.setText(f"第 {group.get('number', 1)} 批上传 {result['uploaded']} 条成功，未提交。"+
                                      result.get('submit_note','请到智投人工处理当前表单。'))
+                if not self.upload_groups:
+                    self.message.setText(self.message.text()+' 按剧明细见「查看本轮按剧汇总」。')
                 self.task_notice(4,'文件已传，待提交',self.message.text(),attention=True)
         except (OSError, ValueError):
             self.upload_needs_review = True
+            self.record_upload_summary(group, 'review', len(group['outputs']))
             self.message.setText('上传结果未能保存，队列已暂停；请先在智投核对当前表单。')
             self.task_notice(4,'上传结果待核对',self.message.text(),attention=True)
         self.refresh_outputs()
@@ -1465,11 +1703,16 @@ class RecreationWorkflowPage(RecreationPage):
     def upload_failed(self, message):
         if not self.upload_busy:
             return
+        self.upload_transfer_active = False
+        group = self.current_upload or (self.upload_groups[0] if self.upload_groups else None)
         if self.upload_attempt:
             self.upload_needs_review = True
             self.upload_attempt = None
             message += '；本批结果待核对，不会自动重传'
             self.refresh_outputs()
+        if group and (not self.upload_stop_event.is_set() or self.upload_needs_review):
+            self.record_upload_summary(group, 'review' if self.upload_needs_review else 'failed',
+                                       len(group['outputs']))
         self.current_upload = None
         self.platform.materials_generation += 1
         self.upload_busy = self.auto_upload_pending = False
@@ -1482,6 +1725,7 @@ class RecreationWorkflowPage(RecreationPage):
 
     def request_stop_all(self):
         self.schedule.stop_on_close()
+        self.bulk.pause()
         self.cancel_auto_continuation()
         if self.recovery_dialog is not None:self.recovery_dialog.reject()
         self.stop_collection()

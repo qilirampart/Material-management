@@ -6,8 +6,10 @@ import re
 import shutil
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
+from threading import Event
 from src.material_name_filter import normalize_exclude_name, NameFilter
 from urllib.parse import urlsplit
 
@@ -24,6 +26,10 @@ class RecreationPlatformError(RuntimeError):
 
 class DownloadQueueBlocked(RecreationPlatformError):
     """Shared dependency failed; pause without consuming unrelated jobs."""
+
+
+class MaterialURLRejected(RecreationPlatformError):
+    """The CDN rejected an address; speculative addresses can be refreshed once."""
 
 
 class PlatformRateLimited(DownloadQueueBlocked):
@@ -127,20 +133,21 @@ def parse_material_page(payload, drama_id, page, size=100):
 
 
 class PlatformMaterialClient:
-    def __init__(self, ws_url, *, should_stop=None, on_wait=None):
+    def __init__(self, ws_url, *, should_stop=None, on_wait=None, prefetch_next=False):
         self.ws_url = ws_url
         self.should_stop = should_stop or (lambda: False)
         self.last_request_at = 0
         self.on_wait = on_wait
+        self.prefetch_next = prefetch_next
 
-    def _wait(self, seconds):
+    def _wait(self, seconds, cancelled=None):
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
-            self._check_stop()
+            self._check_stop(cancelled)
             time.sleep(min(0.2, max(0, deadline - time.monotonic())))
 
-    def _check_stop(self):
-        if self.should_stop():
+    def _check_stop(self, cancelled=None):
+        if self.should_stop() or (cancelled is not None and cancelled()):
             raise RecreationStopped('已停止，已完成的记录和文件保留')
 
     def ensure_ready(self):
@@ -158,22 +165,23 @@ class PlatformMaterialClient:
             time.sleep(0.3)
         raise RecreationPlatformError('素材管理页面未加载完成，尚未查询剧目；请回到“01 登录点众智投”确认登录并打开素材管理后重试')
 
-    def _request(self, operation, **payload):
+    def _request(self, operation, *, cancelled=None, **payload):
         for attempt in range(4):
-            self._wait(max(0, 3 - (time.monotonic() - self.last_request_at)))
+            self._wait(max(0, 3 - (time.monotonic() - self.last_request_at)), cancelled)
+            self._check_stop(cancelled)
             self.last_request_at = time.monotonic()
             try:
-                return self._request_once(operation, **payload)
+                return self._request_once(operation, cancelled=cancelled, **payload)
             except PlatformRateLimited as exc:
                 if attempt == 3:
                     raise
                 seconds = exc.seconds * (attempt + 1)
                 if self.on_wait:
                     self.on_wait({'phase': 'rate_limited', 'seconds': seconds})
-                self._wait(seconds)
+                self._wait(seconds, cancelled)
 
-    def _request_once(self, operation, **payload):
-        self._check_stop()
+    def _request_once(self, operation, *, cancelled=None, **payload):
+        self._check_stop(cancelled)
         job = uuid.uuid4().hex
         result = evaluate_edge_page(self.ws_url, build_platform_job_script(job, operation, payload)) or {}
         if result.get('error'):
@@ -181,7 +189,7 @@ class PlatformMaterialClient:
         deadline = time.monotonic() + 90
         try:
             while time.monotonic() < deadline:
-                self._check_stop()
+                self._check_stop(cancelled)
                 result = evaluate_edge_page(self.ws_url,
                     f'window.__dzRecreationJobs?.[{json.dumps(job)}]') or {}
                 if result.get('pending') is False:
@@ -211,10 +219,10 @@ class PlatformMaterialClient:
                                start_date=start_date, end_date=end_date,exclude_name=normalize_exclude_name(exclude_name))
         return parse_material_page(result, drama['id'], page)
 
-    def source_url(self, material_id):
+    def source_url(self, material_id, *, cancelled=None):
         if not re.fullmatch(r'\d+', str(material_id)):
             raise ValueError('素材 ID 无效')
-        return validate_material_url(self._request('source', material_id=str(material_id))['url'])
+        return validate_material_url(self._request('source', cancelled=cancelled, material_id=str(material_id))['url'])
 
 
 def validate_material_url(url):
@@ -315,6 +323,8 @@ def _download_material_once(url, partial, *, progress=None, should_stop=None):
     with requests.get(url, stream=True, allow_redirects=False, timeout=(10, 15)) as response:
         if response.status_code in {408, 429, 500, 502, 503, 504}:
             raise _RetryableDownloadError()
+        if response.status_code in {401,403}:
+            raise MaterialURLRejected(f'原始视频下载失败（HTTP {response.status_code}），请重试')
         if response.status_code != 200:
             raise RecreationPlatformError(f'原始视频下载失败（HTTP {response.status_code}），请重试')
         total = int(response.headers.get('content-length') or 0)
@@ -337,12 +347,78 @@ def _download_material_once(url, partial, *, progress=None, should_stop=None):
             raise _RetryableDownloadError()
 
 
+class _SourceLookahead:
+    """One pending URL, one requester. Never downloads or writes a batch."""
+    def __init__(self, client, enabled, should_stop):
+        self.client = client
+        self.pool = ThreadPoolExecutor(max_workers=1) if enabled else None
+        self.pending = None
+        self.cancel = Event()
+        self.should_stop = should_stop
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        if self.pool:
+            self.cancel.set()
+            self.pool.shutdown(wait=True, cancel_futures=True)
+            self.pending = None
+
+    def stopped(self):
+        return self.cancel.is_set() or bool(self.should_stop and self.should_stop())
+
+    def submit(self, identity):
+        def resolve():
+            if self.stopped():
+                raise RecreationStopped('下载已停止')
+            return self.client.source_url(identity, cancelled=self.stopped)
+        return self.pool.submit(resolve)
+
+    def get(self, identity):
+        if not self.pool:
+            return self.client.source_url(identity), False
+        if self.pending and self.pending[0] == identity:
+            _, result = self.pending
+            self.pending = None
+            return result.result(), True
+        return self.submit(identity).result(), False
+
+    def ahead(self, batch, items, start, filters):
+        if not self.pool or self.pending or self.stopped():
+            return
+        for index in range(start, len(items)):
+            item = items[index]
+            if filters.reason(item['name']) or _download_available(item):
+                continue
+            try:
+                if batch.download_target(item).exists():
+                    continue
+            except (OSError, ValueError):
+                continue  # The normal loop will report the bad row on its own turn.
+            if not self.stopped():
+                identity = item['source_material_id']
+                self.pending = identity, self.submit(identity)
+            break
+
+
+def _download_available(item):
+    return item.get('path') and Path(item['path']).is_file() and item['download_status'] == 'downloaded'
+
+
 def download_platform_materials(batch, client, identities=None, *, transfer=None, progress=None, should_stop=None,
-                                on_saved=None):
+                                on_saved=None, prefetch_next=None):
     transfer = transfer or download_material
     chosen = set(identities) if identities is not None else None
     items = [x for x in batch.state['sources'] if x.get('source_material_id')
              and (chosen is None or x['video_id'] in chosen)]
+    if prefetch_next is None:
+        prefetch_next = getattr(client, 'prefetch_next', False) is True
+    with _SourceLookahead(client, prefetch_next and len(items) > 1, should_stop) as lookup:
+        return _download_items(batch, items, lookup, transfer, progress, should_stop, on_saved)
+
+
+def _download_items(batch, items, lookup, transfer, progress, should_stop, on_saved):
     filters=NameFilter.for_batch(batch.state)
     counts = {'completed': 0, 'failed': 0, 'skipped': 0, 'excluded':0,'stopped': False, 'folder': str(batch.folder)}
     remaining = dict.fromkeys(x['video_id'] for x in items)
@@ -355,7 +431,7 @@ def download_platform_materials(batch, client, identities=None, *, transfer=None
             remaining.pop(item['video_id'])
             if progress:progress({'phase':'excluded','video_id':item['video_id'],'index':index,'total':len(items),'drama':item['drama']})
             continue
-        if item.get('path') and Path(item['path']).is_file() and item['download_status'] == 'downloaded':
+        if _download_available(item):
             if on_saved:
                 on_saved(item)
             counts['skipped'] += 1
@@ -371,10 +447,20 @@ def download_platform_materials(batch, client, identities=None, *, transfer=None
                 item.update(path=str(target.resolve()), metadata=metadata, download_status='downloaded')
                 item.pop('download_error', None)
             else:
-                url = client.source_url(item['source_material_id'])
+                identity = item['source_material_id']
+                url, prefetched = lookup.get(identity)
+                if should_stop and should_stop():
+                    raise RecreationStopped('下载已停止')
                 partial = batch.begin_download(item['video_id'])
-                transfer(url, partial, should_stop=should_stop,
-                         progress=(lambda info: progress({**event, 'phase': 'downloading', **info})) if progress else None)
+                lookup.ahead(batch, items, index, filters)
+                notify = (lambda info: progress({**event, 'phase': 'downloading', **info})) if progress else None
+                try:
+                    transfer(url, partial, should_stop=should_stop, progress=notify)
+                except MaterialURLRejected:
+                    if not prefetched:
+                        raise
+                    fresh, _ = lookup.get(identity)
+                    transfer(fresh, partial, should_stop=should_stop, progress=notify)
                 if progress:
                     progress({**event, 'phase': 'validating'})
                 batch.complete_download(item['video_id'], should_stop=should_stop)

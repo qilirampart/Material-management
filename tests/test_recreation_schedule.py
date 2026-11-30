@@ -64,6 +64,30 @@ class ScheduledRecreationTests(unittest.TestCase):
         self.assertEqual(download.call_args.args[2], ['41000000001_2'])
         self.assertEqual(result['selected'], 1)
 
+    def test_opt_in_name_filter_is_persisted_and_applies_to_queries_and_downloads(self):
+        task = make_schedule('41000000001', '18:00', '小方块；解说', 'download', '', 1, None, self.now,
+                             include='混剪；精剪')
+        self.store.save(task)
+        task = self.store.load()
+        self.assertEqual((task['include'], task['exclude']), ('混剪, 精剪', '小方块, 解说'))
+        batch = RecreationBatch.create(self.root, [{'id': task['drama'], 'name': '测试剧'}])
+        self.history.note(task['drama'], '5')
+        keywords = []
+
+        def fetch(_drama, keyword, *args):
+            keywords.append(keyword)
+            names = ['合规混剪', '精剪解说', '方形混剪小方块', '普通二创', '旧精剪', '合规精剪']
+            return {'total':len(names), 'has_next':False,
+                    'items':[{'id':str(i), 'name':name, 'book_id':task['drama']}
+                             for i, name in enumerate(names, 1)]}
+
+        client = SimpleNamespace(lookup=lambda drama: drama, fetch_page=fetch)
+        with patch('src.recreation_schedule.download_platform_materials', return_value={'remaining_ids': []}) as download:
+            result = run_schedule(task, batch, client, self.history, due_window(task, self.now), lambda: False)
+        self.assertEqual(keywords, ['混剪', '精剪'])
+        self.assertCountEqual(download.call_args.args[2], ['41000000001_1', '41000000001_6'])
+        self.assertEqual(result['selected'], 2)
+
     def test_download_failure_leaves_pending_batch_and_later_processes_only_selected_sources(self):
         task = make_schedule('41000000001', '18:00', '', 'md5', 'QA', 1, None, self.now)
         batch = RecreationBatch.create(self.root, [{'id': task['drama'], 'name': '测试剧'}])

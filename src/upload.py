@@ -23,6 +23,7 @@ from src.media import (
 
 
 UPLOAD_BATCH_LIMIT = 50
+PAID_SHORT_DRAMA_LINE = 'cltplay'
 UPLOAD_NAME_PREFIX = "APP-繁花-王俨-改md5-情报台"
 RECREATION_UPLOAD_PREFIXES = {'md5':'APP-繁花-王俨-改md5','micro':'APP-繁花-王俨-微创新'}
 FIXED_DEPARTMENTS = [
@@ -383,6 +384,7 @@ def load_upload_preferences(path):
         "dramas": dramas,
         "uploader_initials": str(data.get("uploader_initials", "")).strip(),
         "default_director": str(data.get("default_director") or "").strip(),
+        "business_line": PAID_SHORT_DRAMA_LINE if data.get("business_line") == PAID_SHORT_DRAMA_LINE else "",
     }
 
 
@@ -420,6 +422,15 @@ def remember_upload_preferences(path, *, drama_name, drama_platform_id, director
 def remember_default_director(path, director):
     preferences = load_upload_preferences(path)
     preferences['default_director'] = director.strip()
+    _write_upload_preferences(path, preferences)
+    return preferences
+
+
+def remember_business_line(path, line):
+    if line not in ('', PAID_SHORT_DRAMA_LINE):
+        raise ValueError('不支持的可用业务线')
+    preferences = load_upload_preferences(path)
+    preferences['business_line'] = line
     _write_upload_preferences(path, preferences)
     return preferences
 
