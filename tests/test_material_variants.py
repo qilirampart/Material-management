@@ -1,3 +1,5 @@
+import errno
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,6 +10,86 @@ from src.media import FFmpegCancelled, probe, run
 
 
 class MaterialVariantTests(unittest.TestCase):
+    def test_processing_write_retries_only_temporary_windows_conflicts(self):
+        from src.material_variants import retry_processing_write, processing_io_detail
+        locked = PermissionError(errno.EACCES, 'locked')
+        locked.winerror = 33
+        with patch('src.material_variants.time.sleep'), patch('src.material_variants.save_json',
+                side_effect=[locked, None]) as write:
+            retry_processing_write(write)
+            self.assertEqual(write.call_count, 2)
+        for error, text in ((PermissionError(errno.EACCES, 'access denied'), '拒绝访问'),
+                            (OSError(errno.ENOSPC, 'no space'), '空间不足'),
+                            (FileNotFoundError(errno.ENOENT, 'missing'), '找不到')):
+            with patch('src.material_variants.save_json', side_effect=error) as write:
+                with self.assertRaises(OSError):
+                    retry_processing_write(write)
+                write.assert_called_once()
+            detail = processing_io_detail(error, 'test/output')
+            self.assertIn(text, detail)
+            self.assertIn(f'errno {error.errno}', detail)
+            self.assertIn('test/output', detail)
+
+    def test_windows_access_denied_is_retried_only_for_atomic_record_replace(self):
+        from src.material_variants import retry_processing_write, processing_io_detail
+        denied = PermissionError(errno.EACCES, 'access denied', 'test/manifest.json.tmp')
+        denied.winerror = 5
+        denied.filename2 = 'test/manifest.json'
+        blocked = PermissionError(errno.EACCES, 'access denied', 'test/manifest.json.tmp')
+        blocked.winerror = 5
+        with patch('src.material_variants.time.sleep'), patch('src.material_variants.save_json',
+                side_effect=[denied, None]) as write:
+            retry_processing_write(write)
+            self.assertEqual(write.call_count, 2)
+        self.assertIn('替换记录被拒绝', processing_io_detail(denied, 'test/manifest.json'))
+        self.assertIn('短时占用', processing_io_detail(denied, 'test/manifest.json'))
+        with patch('src.material_variants.save_json', side_effect=blocked) as write:
+            with self.assertRaises(PermissionError):
+                retry_processing_write(write)
+            write.assert_called_once()
+
+    def test_manifest_failure_retains_verified_outputs_and_queues_only_unstarted_versions(self):
+        from src.batch import save_json
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root/'source.mp4'
+            run(['ffmpeg','-y','-v','error','-f','lavfi','-i','testsrc2=size=160x240:rate=15:duration=1',
+                 '-c:v','libx264',str(source)])
+            items = [{'video_id': str(i), 'path': str(source), 'drama': '测试剧'} for i in range(1, 5)]
+            error = PermissionError(errno.EACCES, 'Sharing violation')
+            error.winerror = 32
+            failures = []
+            def save(path, payload):
+                if len(payload['outputs']) >= 3:
+                    failures.append(path)
+                    raise error
+                save_json(path, payload)
+            with patch('src.material_variants.save_json', side_effect=save):
+                result = generate_variants(items, root/'out', VariantOptions(mode='md5'))
+            self.assertTrue(result['stopped'])
+            self.assertIn('WinError 32', result['stop_reason'])
+            self.assertIn('manifest.json', result['stop_reason'])
+            self.assertEqual(len(failures), 3)
+            self.assertEqual([x['source_video_id'] for x in result['outputs']], ['1','2','3'])
+            self.assertEqual(result['manifest_unrecorded'], [result['outputs'][-1]['path']])
+            self.assertEqual([(e['video_id'], e['retryable']) for e in result['failed']], [('4', True)])
+            self.assertEqual(len(json.loads(Path(result['manifest']).read_text(encoding='utf-8'))['outputs']), 2)
+            self.assertEqual(len(list((root/'out').rglob('*.mp4'))), 3)
+
+    def test_output_root_that_is_a_file_keeps_all_items_unstarted(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            blocked = root/'file-not-directory'
+            blocked.write_text('leave untouched', encoding='utf-8')
+            result = generate_variants([{'video_id': '123', 'path': 'unused.mp4'}],
+                                       blocked, VariantOptions(mode='md5'))
+            self.assertTrue(result['stopped'])
+            self.assertIn('创建加工目录失败', result['stop_reason'])
+            self.assertIn(str(blocked), result['stop_reason'])
+            self.assertEqual(result['outputs'], [])
+            self.assertTrue(result['failed'][0]['retryable'])
+            self.assertEqual(blocked.read_text(encoding='utf-8'), 'leave untouched')
+
     def test_mac_supplemental_chinese_font_is_available_without_pingfang(self):
         from src.material_variants import _font_file
         font = Path('/System/Library/Fonts/Supplemental/Songti.ttc')

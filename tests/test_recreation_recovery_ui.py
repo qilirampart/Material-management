@@ -42,18 +42,23 @@ class RecoveryUiTests(unittest.TestCase):
             self.assertEqual(d.result(),QDialog.DialogCode.Rejected)
             self.assertEqual(RecreationBatch.load(batch.folder).state['outputs'],[])
 
-    def test_workflow_restores_original_batch_without_touching_other_batch_or_uploading(self):
+    def test_workflow_restores_temporary_manifest_without_touching_other_batch_or_uploading(self):
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder);batch,manifest,output=fixtures.RecoveryTests().fixture(root)
+            temporary=manifest.with_suffix('.json.tmp')
+            manifest.rename(temporary)
             page=RecreationWorkflowPage({'output_root':str(root),'recreation_preferences_path':str(root/'workspace.json')},restore=False)
             page.setParent(self.host);page.drama_input.setPlainText('4200-另一剧');page.create_batch()
             other=page.batch.folder
             def run_dialog(dialog):
-                self.settle(dialog);dialog.restore_selected();self.settle(dialog)
+                self.settle(dialog)
+                self.assertIn('临时清单',dialog.status.text())
+                dialog.restore_selected();self.settle(dialog)
                 return QDialog.DialogCode.Accepted
-            with patch('src.recreation_workflow.QFileDialog.getOpenFileName',return_value=(str(manifest),'')),patch('src.recreation_workflow.RecoveryDialog.exec',new=run_dialog),patch.object(page,'begin_upload') as upload:
+            with patch('src.recreation_workflow.QFileDialog.getOpenFileName',return_value=(str(temporary),'')) as choose,patch('src.recreation_workflow.RecoveryDialog.exec',new=run_dialog),patch.object(page,'begin_upload') as upload:
                 page.recover_products()
                 self.assertFalse(upload.called)
+                self.assertIn('manifest.json.tmp',choose.call_args.args[-1])
             self.assertEqual(page.batch.folder,other)
             self.assertEqual(RecreationBatch.load(other).state['outputs'],[])
             self.assertEqual(len(page.catalog),1);self.assertEqual(page.catalog[0]['path'],output['path'])

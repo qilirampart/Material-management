@@ -980,8 +980,8 @@ class RecreationWorkflowPage(RecreationPage):
     def recover_products(self):
         if self.work_in_progress():
             self.message.setText('请先完成当前任务，再找回成品');return
-        path,_=QFileDialog.getOpenFileName(self,'选择加工目录中的 manifest.json',str(self.batch.folder) if self.batch else '',
-            '加工记录 (manifest.json)')
+        path,_=QFileDialog.getOpenFileName(self,'选择正式或临时加工清单',str(self.batch.folder) if self.batch else '',
+            '加工清单 (manifest.json manifest.json.tmp)')
         if not path:return
         dialog=RecoveryDialog(path,self);self.recovery_dialog=dialog
         try:

@@ -1,6 +1,6 @@
 [Setup]
 #ifndef AppVersion
-#define AppVersion "0.5.10"
+#define AppVersion "0.5.11"
 #endif
 #ifndef AppSourceDir
 #define AppSourceDir "release\素材投放助手"

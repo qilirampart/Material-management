@@ -14,7 +14,7 @@ on:
       version:
         description: Release version without the v prefix
         required: true
-        default: 0.5.10
+        default: 0.5.11
         type: string
 
 permissions:
@@ -201,13 +201,11 @@ jobs:
           name: v${{ needs.prepare.outputs.version }}
           generate_release_notes: true
           body: |
-            **智投下载试用提速**：可在「设置 → 任务与存储」开启「智投下载时提前获取下一条地址」。仍一次下载一个文件，默认关闭。
+            **批量改 MD5 / 微创新**：加工清单短时被占用时会自动重试写入。持续失败时保留已校验的成品，将没做的版本标为「尚未处理」，排除故障后可点击「重试未完成项」。
 
-            **上传续批**：状态读取超时不会重复上传。可在上传页核对本批并保留队列，确认后继续下一批。
+            **找回漏记成品**：「自动上传 → 找回加工成品」可选择普通清单 `manifest.json`，也能检查写入中断留下的 `manifest.json.tmp`，只恢复核对通过的成品。
 
-            **可用业务线**：可指定「客户端-付费短剧」，选择保存在本机；默认保持智投原设置。
-
-            **流程增强**：多剧可批量处理并暂停后续跑；定时扫描可自定义名称筛选；上传页可查看本轮按剧汇总。手动上传和另一部剧的单路改 MD5 可选择同时运行，默认关闭。
+            **错误详情**：「失败明细」会显示失败步骤、系统错误码和路径，可以一键复制诊断详情。
 
             Windows：推荐下载 `DianzhongMaterialAssistant-Setup-版本号.exe` 完整安装包，无需另装 Python 或 FFmpeg。
 

@@ -12,6 +12,37 @@ from src.recreation_recovery import inspect_manifest_recovery,commit_manifest_re
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_temporary_manifest_can_recover_output_missing_from_last_committed_manifest(self):
+        with tempfile.TemporaryDirectory() as folder:
+            batch,manifest,output=self.fixture(Path(folder))
+            temporary=manifest.with_suffix('.json.tmp')
+            original=manifest.read_bytes()
+            temporary.write_bytes(original)
+            prior=json.loads(original)
+            prior['outputs']=[]
+            manifest.write_text(json.dumps(prior),encoding='utf-8')
+            committed=manifest.read_bytes()
+            self.assertEqual(inspect_manifest_recovery(manifest)['entries'],[])
+            plan=inspect_manifest_recovery(temporary)
+            self.assertTrue(plan['temporary'])
+            self.assertEqual(plan['entries'][0]['status'],'ready')
+            self.assertEqual(RecreationBatch.load(batch.folder).state['outputs'],[])
+            recovered,count=commit_manifest_recovery(plan,[0])
+            self.assertEqual(count,1)
+            self.assertEqual(recovered.state['outputs'][0]['path'],output['path'])
+            self.assertEqual(manifest.read_bytes(),committed)
+            self.assertEqual(temporary.read_bytes(),original)
+            self.assertEqual(inspect_manifest_recovery(temporary)['entries'][0]['status'],'duplicate')
+
+    def test_truncated_temporary_manifest_does_not_change_the_batch(self):
+        with tempfile.TemporaryDirectory() as folder:
+            batch,manifest,_=self.fixture(Path(folder))
+            temporary=manifest.with_suffix('.json.tmp')
+            temporary.write_text('{"options":',encoding='utf-8')
+            with self.assertRaisesRegex(ValueError,'临时加工清单不完整'):
+                inspect_manifest_recovery(temporary)
+            self.assertEqual(RecreationBatch.load(batch.folder).state['outputs'],[])
+
     def fixture(self,root):
         source=root/'source.mp4'
         run(['ffmpeg','-y','-v','error','-f','lavfi','-i','testsrc2=size=240x240:rate=30:duration=1',

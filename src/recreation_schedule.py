@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from src.batch import save_json
 from src.material_name_filter import NameFilter, normalize_exclude_name, normalize_name_terms
-from src.material_variants import VariantOptions, generate_variants
+from src.material_variants import VariantOptions, generate_variants, processing_io_detail, retry_processing_write
 from src.micro_presets import validate_settings
 from src.recreation import RecreationBatch
 from src.recreation_platform import collect_platform_materials, download_platform_materials
@@ -222,7 +222,18 @@ def run_schedule(task, batch, client, history, window, should_stop, *, progress=
         inputs = [s for s in batch.state['sources'] if versions.get(s['video_id'])]
         result = generate_variants(inputs, root, options, should_stop=should_stop,
                                    progress=progress, versions_by_id=versions)
-        batch.add_outputs(result['outputs'])
+        try:
+            if result['outputs']:
+                retry_processing_write(lambda: batch.add_outputs(result['outputs']))
+        except OSError as exc:
+            info = processing_io_detail(exc, batch.folder/'recreation.json')
+            advice = ('有成品未写入加工清单；请保留这些文件，核对后再决定是否重试。\n成品：'
+                      + '\n'.join(result['manifest_unrecorded']) if result.get('manifest_unrecorded') else
+                      '请在上传页使用“找回加工成品”恢复记录。')
+            detail = f'保存批次失败，已生成的视频保留。{advice}\n{info}'
+            if result.get('stop_reason'):
+                detail += '\n' + result['stop_reason']
+            return {'done': False, 'selected': count, 'attention': True, 'message': detail}
         if result['stopped'] or result['failed']:
             return {'done': False, 'selected': count, 'attention': True,
                     'message': result.get('stop_reason') or f"加工未完成：{len(result['failed'])} 版失败；已完成的成品保留"}

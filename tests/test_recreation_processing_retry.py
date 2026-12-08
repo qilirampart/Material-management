@@ -1,3 +1,4 @@
+import errno
 import os
 import tempfile
 import time
@@ -43,8 +44,8 @@ class ProcessingRetryTests(unittest.TestCase):
         alias.mkdir()
         return alias/'..'
 
-    def wait(self, panel):
-        until = time.monotonic()+10
+    def wait(self, panel, timeout=10):
+        until = time.monotonic()+timeout
         while panel.busy and time.monotonic()<until:
             self.app.processEvents()
             time.sleep(.01)
@@ -180,6 +181,52 @@ class ProcessingRetryTests(unittest.TestCase):
             self.assertEqual(len(list((batch.folder/'加工成品').rglob('*.mp4'))), 1)
             self.assertTrue(panel.failure_button.isEnabled())
             self.assertFalse(panel.retry_button.isEnabled())
+            page.close()
+
+    def test_manifest_interruption_ingests_verified_products_and_retries_only_pending(self):
+        from src.batch import save_json
+        with tempfile.TemporaryDirectory() as folder:
+            page, batch, good, bad = self.fixture(self.aliased_root(folder))
+            copyfile(good, bad)
+            panel = page.md5
+            err = PermissionError(errno.EACCES, 'Sharing violation')
+            err.winerror = 32
+            def save(path, payload):
+                if len(payload['outputs']) == 2:
+                    raise err
+                save_json(path, payload)
+            with patch('src.material_variants.save_json', side_effect=save):
+                panel.start()
+                self.wait(panel, timeout=45)
+            self.assertIn('已入库 2 个', panel.status.text())
+            self.assertIn('WinError 32', panel.last_stop_reason)
+            self.assertIn('manifest.json', panel.last_stop_reason)
+            self.assertEqual([(x['name'], x['stage']) for x in panel.failures], [('third.mp4','尚未处理')])
+            self.assertTrue(panel.retry_button.isEnabled())
+            self.assertEqual(len(RecreationBatch.load(batch.folder).state['outputs']), 2)
+            panel.retry_button.click()
+            self.wait(panel, timeout=45)
+            self.assertEqual(len(RecreationBatch.load(batch.folder).state['outputs']), 3)
+            self.assertFalse(panel.failures)
+            page.close()
+
+    def test_parallel_work_preserves_finished_output_and_exposes_unstarted_items_on_write_failure(self):
+        from src.material_variants import VariantOptions
+        with tempfile.TemporaryDirectory() as folder:
+            page, batch, _, _ = self.fixture(self.aliased_root(folder))
+            sources = batch.state['sources']
+            orphan = {'path': 'verified.mp4', 'source_video_id': sources[0]['video_id'], 'version': 1}
+            interrupted = {'outputs': [orphan], 'failed': [], 'stopped': True, 'write_interrupted': True,
+                           'stop_reason': 'WinError 32', 'manifest_unrecorded': ['verified.mp4']}
+            with patch('src.recreation_processing.generate_variants', return_value=interrupted) as generate, \
+                    patch('src.recreation_processing.resource_issue', return_value='资源不足'):
+                result = page.md5.parallel_folder(sources, batch.folder/'加工成品', VariantOptions(mode='md5'),
+                                                {}, {}, Event(), None, {}, lambda _: None)
+            generate.assert_called_once()
+            self.assertEqual(result['outputs'], [orphan])
+            self.assertEqual(result['manifest_unrecorded'], ['verified.mp4'])
+            self.assertEqual([x['video_id'] for x in result['failed']], [s['video_id'] for s in sources[1:]])
+            self.assertTrue(all(x['retryable'] for x in result['failed']))
             page.close()
 
     def test_dual_run_processes_two_sources_concurrently_and_persists_both(self):

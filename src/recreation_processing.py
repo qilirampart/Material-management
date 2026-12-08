@@ -5,13 +5,15 @@ from collections import defaultdict
 from pathlib import Path
 from dataclasses import asdict
 from PySide6.QtCore import Signal
+from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QFormLayout, QLineEdit,
     QSpinBox, QScrollArea,QComboBox, QDialog, QPlainTextEdit, QDialogButtonBox,
     QProgressBar, QTableWidgetItem, QMessageBox)
 from src.ui_design import card, label, btn, Background
 from src.desktop_widgets import local_open
 from src.variant_dialog import VariantDialog
-from src.material_variants import VariantOptions, generate_variants, render_micro_preview
+from src.material_variants import (VariantOptions, generate_variants, processing_io_detail,
+    render_micro_preview, retry_processing_write)
 from src.micro_preview import MicroPreviewDialog
 from src.media import FFmpegCancelled, FFmpegError
 from src.recreation import RecreationBatch
@@ -52,7 +54,7 @@ class ProcessingWorkbench(QWidget):
         self.remove_button = btn('移出列表', self.remove_selected)
         actions.addWidget(self.remove_button)
         self.failure_button = btn('失败明细…', self.show_failures)
-        self.retry_button = btn('仅重试失败项', lambda: self.start(retry=True))
+        self.retry_button = btn('重试未完成项', lambda: self.start(retry=True))
         self.failure_button.setEnabled(False)
         self.retry_button.setEnabled(False)
         actions.addWidget(self.failure_button)
@@ -183,8 +185,11 @@ class ProcessingWorkbench(QWidget):
             if failures:
                 if any(not entry['retryable'] for entry in failures):
                     status = '需要核对 · 查看明细'
+                elif all(entry['stage'] == '尚未处理' for entry in failures):
+                    status = f'{len(failures)} 版尚未处理'
                 else:
-                    status = f"{len(failures)} 版失败 · {failures[0]['stage']}"
+                    failed = [entry for entry in failures if entry['stage'] != '尚未处理']
+                    status = f"{len(failed)} 版失败 · {failed[0]['stage']}"
             for col, value in enumerate((item['name'], Path(item['batch_folder']).name + ' · ' + item['drama'], status), 1):
                 cell = QTableWidgetItem(value)
                 cell.setToolTip('\n'.join(f"第 {entry['version']} 版：{entry['error']}" for entry in failures)
@@ -229,6 +234,11 @@ class ProcessingWorkbench(QWidget):
         layout.addWidget(details)
         buttons = QDialogButtonBox(QDialogButtonBox.Close)
         buttons.button(QDialogButtonBox.Close).setText('关闭')
+        copy = buttons.addButton('复制诊断详情', QDialogButtonBox.ActionRole)
+        def copy_details():
+            QGuiApplication.clipboard().setText(details.toPlainText())
+            copy.setText('已复制')
+        copy.clicked.connect(copy_details)
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
         dialog.exec()
@@ -356,7 +366,8 @@ class ProcessingWorkbench(QWidget):
                 groups[item['batch_folder']].append(item)
             outputs, failed, completed = [], [], set()
             stopped, stop_reason = False, ''
-            for folder, sources in groups.items():
+            grouped = list(groups.items())
+            for position, (folder, sources) in enumerate(grouped):
                 if self.stop_event.is_set():
                     break
                 by_id = {x['video_id']: x for x in sources}
@@ -370,8 +381,9 @@ class ProcessingWorkbench(QWidget):
                 try:
                     # Recheck the batch at execution time, not just import time.
                     RecreationBatch.load(folder, recover_interrupted=False)
-                except (OSError, ValueError):
-                    failed.extend(folder_failures('读取批次', '来源批次记录不可用，已跳过此批次', retryable=True))
+                except (OSError, ValueError) as exc:
+                    info = processing_io_detail(exc, Path(folder)/'recreation.json') if isinstance(exc, OSError) else str(exc)
+                    failed.extend(folder_failures('读取批次', f'来源批次记录不可用，已跳过此批次。\n{info}', retryable=True))
                     continue
                 try:
                     destination=Path(folder)/'加工成品'
@@ -383,24 +395,38 @@ class ProcessingWorkbench(QWidget):
                         result = generate_variants(sources,destination,options,
                             progress=task.progress.emit,should_stop=self.stop_event.is_set,
                             resolved_plans=frozen_plans,**kwargs)
-                except OSError:
-                    failed.extend(folder_failures('写入加工目录', '无法写入文件或加工记录；请先检查权限及可能已生成的成品',
+                except OSError as exc:
+                    failed.extend(folder_failures('写入加工目录', processing_io_detail(exc, destination),
                         retryable=False, manifest=str(Path(folder) / '加工成品')))
                     continue
                 failed.extend({**entry, 'batch_folder': folder, 'name': by_id[entry['video_id']]['name'],
                                'retryable': entry.get('retryable', True),
                                'stage': entry.get('stage', '处理视频'), 'manifest': entry.get('manifest', result.get('manifest',''))}
                               for entry in result['failed'])
+                if result.get('write_interrupted'):
+                    failed.extend(
+                        {'batch_folder': remaining_folder, 'video_id': item['video_id'], 'name': item['name'],
+                         'version': version, 'stage': '尚未处理',
+                         'error': '因前一批次写入失败而停止；排除上方故障后可重试此版本。',
+                         'retryable': True}
+                        for remaining_folder, remaining_sources in grouped[position + 1:]
+                        for item in remaining_sources
+                        for version in (retry_versions[remaining_folder][item['video_id']] if retry
+                                        else range(1, options.variants + 1)))
                 try:
                     if result['outputs']:
                         batch = RecreationBatch.load(folder, recover_interrupted=False)
-                        batch.add_outputs(result['outputs'])
-                except (OSError, ValueError):
-                    failed.extend({'batch_folder': folder, 'video_id': x['source_video_id'],
-                                   'name': by_id[x['source_video_id']]['name'], 'version': x['version'],
-                                   'stage': '保存批次', 'error': '成品已保留；请在上传页使用“找回加工成品”恢复记录',
-                                   'retryable': False, 'manifest':result.get('output_manifests',{}).get(x['path'],result.get('manifest',''))}
-                                  for x in result['outputs'])
+                        retry_processing_write(lambda: batch.add_outputs(result['outputs']))
+                except (OSError, ValueError) as exc:
+                    info = processing_io_detail(exc, Path(folder)/'recreation.json') if isinstance(exc, OSError) else str(exc)
+                    unrecorded = set(result.get('manifest_unrecorded', []))
+                    for x in result['outputs']:
+                        advice = ('成品已校验并保留，但加工清单也未记录该文件。请保留成品，不要直接重做。'
+                                  if x['path'] in unrecorded else '成品已保留；请在上传页使用“找回加工成品”恢复记录。')
+                        failed.append({'batch_folder': folder, 'video_id': x['source_video_id'],
+                                       'name': by_id[x['source_video_id']]['name'], 'version': x['version'],
+                                       'stage': '保存批次', 'error': f'{advice}\n成品：{x["path"]}\n{info}',
+                                       'retryable': False, 'manifest':result.get('output_manifests',{}).get(x['path'],result.get('manifest',''))})
                     if result['stopped']:
                         stopped, stop_reason = True, result.get('stop_reason', '')
                         break
@@ -435,8 +461,9 @@ class ProcessingWorkbench(QWidget):
 
     def parallel_folder(self, sources, destination, options, kwargs, frozen, download, consent, budget, progress):
         stop_new=threading.Event()
-        result={'outputs':[],'failed':[],'stopped':False,'stop_reason':'','output_manifests':{}}
+        result={'outputs':[],'failed':[],'stopped':False,'stop_reason':'','output_manifests':{},'manifest_unrecorded':[]}
         last_slots=None
+        processed=set()
 
         def slots():
             nonlocal last_slots
@@ -452,24 +479,36 @@ class ProcessingWorkbench(QWidget):
             try:
                 item=generate_variants([source],destination,options,should_stop=self.stop_event.is_set,
                                        resolved_plans=frozen,**kwargs)
-            except OSError:
+            except OSError as exc:
                 versions=kwargs.get('versions_by_id',{}).get(source['video_id'],range(1,options.variants+1))
                 item={'outputs':[],'stopped':False,'failed':[
                     {'video_id':source['video_id'],'version':v,'stage':'写入加工目录',
-                     'error':'无法写入成品或清单，请先核对输出目录','retryable':False} for v in versions]}
+                     'error':processing_io_detail(exc, destination),'retryable':False} for v in versions]}
             if item['stopped']:
                 stop_new.set()
-            return item
+            return source['video_id'], item
 
-        for index,item in enumerate(limited_work(sources,one,slots,
+        for index,(video_id,item) in enumerate(limited_work(sources,one,slots,
                                   lambda:stop_new.is_set() or self.stop_event.is_set()),1):
+            processed.add(video_id)
             result['outputs'].extend(item['outputs'])
             result['failed'].extend({**entry,'manifest':item.get('manifest','')} for entry in item['failed'])
             result['output_manifests'].update({entry['path']:item.get('manifest','') for entry in item['outputs']})
+            if item.get('write_interrupted'):
+                result['manifest_unrecorded'].extend(item['manifest_unrecorded'])
+                result['write_interrupted'] = True
             if item['stopped']:
                 result['stopped']=True
-                result['stop_reason']=item.get('stop_reason') or result['stop_reason']
+                reason=item.get('stop_reason')
+                if reason:
+                    result['stop_reason'] = '\n\n'.join(filter(None, (result['stop_reason'], reason)))
             progress({'phase':'parallel_item','index':index,'total':len(sources),'lanes':last_slots})
+        if result.get('write_interrupted'):
+            result['failed'].extend(
+                {'video_id': source['video_id'], 'version': version, 'stage': '尚未处理',
+                 'error': '因本轮写入失败而停止；排除上方故障后可重试此版本。', 'retryable': True}
+                for source in sources if source['video_id'] not in processed
+                for version in kwargs.get('versions_by_id',{}).get(source['video_id'],range(1,options.variants+1)))
         return result
 
     def processing_interrupted(self, message):
@@ -522,8 +561,10 @@ class ProcessingWorkbench(QWidget):
             recent = merged
         self.failures = list(recent.values())
         self.last_stop_reason = (result.get('stop_reason') or '已停止') if result['stopped'] else ''
-        detail = (f"已入库 {len(result['outputs'])} 个 · 待处理失败 {len(self.failures)} 个"
-                  + (' · ' + self.last_stop_reason if self.last_stop_reason else ''))
+        pending = sum(entry['stage'] == '尚未处理' for entry in self.failures)
+        detail = (f"已入库 {len(result['outputs'])} 个 · 失败或待核对 {len(self.failures) - pending} 个"
+                  + (f' · 尚未处理 {pending} 个' if pending else '')
+                  + (' · ' + self.last_stop_reason.splitlines()[0] + ' 请查看加工明细。' if self.last_stop_reason else ''))
         if not result['stopped']:
             if result['outputs']:
                 detail += '。下一步：在「自动上传」页核对并选择成品。'
@@ -531,9 +572,10 @@ class ProcessingWorkbench(QWidget):
                 detail += ' 失败项可查看明细后再重试。'
         self.status.setText(detail)
         if not self.stop_event.is_set():
+            notice = detail if not self.last_stop_reason else f'已入库 {len(result["outputs"])} 个。\n{self.last_stop_reason}'
             self.owner.task_notice(2 if self.mode=='md5' else 3,
                 ('改 MD5' if self.mode=='md5' else '微创新')+('待处理' if result['stopped'] else '本轮结束'),
-                self.status.text(),attention=bool(self.failures or result['stopped']))
+                notice,attention=bool(self.failures or result['stopped']))
         if result['outputs']:
             self.last_output = result['outputs'][-1]['path']
             self.preview_button.setEnabled(True)

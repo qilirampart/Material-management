@@ -1,6 +1,7 @@
 """Local, non-destructive material processing; optional future clip-selection boundary."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import math
 import os
@@ -9,6 +10,7 @@ import random
 import shutil
 import subprocess
 import tempfile
+import time
 import uuid
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
@@ -566,6 +568,50 @@ def render_micro_preview(source, target, options, *, start=0, seconds=10, progre
             'source_path':str(Path(source).resolve()),'preview_section':preview_section}
 
 
+def _record_replace_denied(exc):
+    # Windows can return ACCESS_DENIED when the target lacks delete sharing.
+    # Only retry this ambiguous code for our atomic JSON replace, not writes
+    # to a directory/file that genuinely may not be writable.
+    src, dst = exc.filename, getattr(exc, 'filename2', None)
+    return (getattr(exc, 'winerror', None) == 5 and isinstance(src, (str, os.PathLike))
+            and isinstance(dst, (str, os.PathLike)) and Path(dst).suffix.lower() == '.json'
+            and Path(src) == Path(dst).with_suffix(Path(dst).suffix + '.tmp'))
+
+
+def retry_processing_write(write):
+    for delay in (0.15, 0.4, None):
+        try:
+            return write()
+        except OSError as exc:
+            if delay is None or (getattr(exc, 'winerror', None) not in (32, 33) and not _record_replace_denied(exc)):
+                raise
+            time.sleep(delay)
+
+
+def processing_io_detail(exc, path):
+    winerror = getattr(exc, 'winerror', None)
+    code = f'WinError {winerror}' if winerror is not None else (
+        f'errno {exc.errno}' if exc.errno is not None else type(exc).__name__)
+    if winerror in (32, 33):
+        action = '文件正被其他程序占用或锁定；关闭正在使用该文件的程序后重试'
+    elif _record_replace_denied(exc):
+        action = '替换记录被拒绝；可能有程序短时占用记录，也可能是目录权限或安全软件拦截。请先关闭正在查看此记录的程序'
+    elif winerror in (39, 112) or exc.errno == errno.ENOSPC:
+        action = '系统报告当前写入位置空间不足；检查该目录所在卷及配额'
+    elif winerror == 5 or exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+        action = '系统拒绝访问；请检查此路径的权限、只读状态或安全软件拦截记录'
+    elif winerror == 206 or exc.errno == errno.ENAMETOOLONG:
+        action = '文件名或路径过长；请使用较短的保存路径'
+    elif winerror in (2, 3, 15) or exc.errno == errno.ENOENT:
+        action = '找不到文件、目录或磁盘；请确认该路径仍可访问'
+    else:
+        action = '文件读写失败；请按下方系统信息和路径排查'
+    original = exc.strerror or error_summary(exc).split(': ', 1)[-1]
+    paths = [getattr(exc, attr, None) for attr in ('filename', 'filename2')]
+    locations = ' → '.join(str(p) for p in paths if p is not None) or str(path)
+    return f'{action}。\n系统：{code} · {original}\n路径：{locations}'
+
+
 def generate_variants(items, output_root, options, *, progress=None, should_stop=None, resolved_plans=None,
                       versions_by_id=None):
     options.validate()
@@ -577,15 +623,42 @@ def generate_variants(items, output_root, options, *, progress=None, should_stop
         raise ValueError('重试版本不在原加工范围内')
     run_id = datetime.now().strftime('%Y%m%d_%H%M%S') + '_' + uuid.uuid4().hex[:6]
     root = Path(output_root) / run_id
-    root.mkdir(parents=True, exist_ok=False)
-    result = {'outputs': [], 'failed': [], 'stopped': False, 'manifest': str(root / 'manifest.json')}
-    total = sum(len(versions) for _, versions in planned)
+    manifest = root / 'manifest.json'
+    result = {'outputs': [], 'failed': [], 'stopped': False, 'manifest': str(manifest)}
+    pending = [(item['video_id'], version) for item, versions in planned for version in versions]
+    total = len(pending)
     index = 0
+    checkpointed = 0
 
-    def persist():
-        save_json(Path(result['manifest']), {'options': asdict(options), **result})
+    def interrupt_write(stage, exc, path, completed):
+        verified = result['outputs']
+        result['manifest_unrecorded'] = [item['path'] for item in verified[checkpointed:]]
+        previous = result.get('stop_reason')
+        detail = f'{stage}失败。{processing_io_detail(exc, path)}'
+        if previous:
+            detail = f'{previous}\n{detail}'
+        result.update(stopped=True, stop_reason=detail, write_interrupted=True)
+        result['failed'].extend({'video_id': video_id, 'version': version, 'stage': '尚未处理',
+                                 'error': '因本轮写入失败而停止；排除上方故障后可重试此版本。',
+                                 'retryable': True} for video_id, version in pending[completed:])
 
-    persist()
+    def persist(completed):
+        nonlocal checkpointed
+        try:
+            retry_processing_write(lambda: save_json(manifest, {'options': asdict(options), **result}))
+        except OSError as exc:
+            interrupt_write('保存加工清单', exc, manifest, completed)
+            return False
+        checkpointed = len(result['outputs'])
+        return True
+
+    try:
+        root.mkdir(parents=True, exist_ok=False)
+    except OSError as exc:
+        interrupt_write('创建加工目录', exc, root, 0)
+        return result
+    if not persist(0):
+        return result
     metadata_cache = {}
     estimated_bytes = 0
     try:
@@ -614,7 +687,10 @@ def generate_variants(items, output_root, options, *, progress=None, should_stop
             require_disk_space(root, estimated_bytes)
     except (DiskSpaceLow, FFmpegCancelled) as exc:
         result.update(stopped=True, stop_reason=str(exc))
-        persist()
+        persist(0)
+        return result
+    except OSError as exc:
+        interrupt_write('检查输出磁盘', exc, root, 0)
         return result
     for item, versions in planned:
         source_metadata = None
@@ -622,7 +698,7 @@ def generate_variants(items, output_root, options, *, progress=None, should_stop
         for version in versions:
             if should_stop and should_stop():
                 result['stopped'] = True
-                persist()
+                persist(index)
                 return result
             index += 1
             target = None
@@ -685,14 +761,14 @@ def generate_variants(items, output_root, options, *, progress=None, should_stop
                     progress({'phase': 'completed', 'index': index, 'total': total, 'video_id': item['video_id']})
             except DiskSpaceLow as exc:
                 result.update(stopped=True, stop_reason=str(exc))
-                persist()
+                persist(index - 1)
                 return result
             except FFmpegCancelled:
                 if target:
                     target.unlink(missing_ok=True)
                     target.with_suffix('.cover.png').unlink(missing_ok=True)
                 result['stopped'] = True
-                persist()
+                persist(index - 1)
                 return result
             except (OSError, ValueError, FFmpegError, subprocess.SubprocessError) as exc:
                 retryable = True
@@ -702,8 +778,8 @@ def generate_variants(items, output_root, options, *, progress=None, should_stop
                         target.with_suffix('.cover.png').unlink(missing_ok=True)
                     except OSError:
                         retryable = False
-                message = ('没有文件读取或写入权限' if isinstance(exc, PermissionError)
-                           else error_summary(exc).split(': ', 1)[-1])
+                message = (processing_io_detail(exc, target or item['path'])
+                           if isinstance(exc, OSError) else error_summary(exc).split(': ', 1)[-1])
                 if stage == '读取原片' and 'moov atom not found' in message.lower():
                     message = 'MP4 文件不完整或已损坏，无法读取视频信息。请重新下载或更换原片。'
                 if not retryable:
@@ -713,5 +789,6 @@ def generate_variants(items, output_root, options, *, progress=None, should_stop
                 if progress:
                     progress({'phase': 'failed', 'index': index, 'total': total,
                               'video_id': item['video_id'], 'error': message})
-            persist()
+            if not persist(index):
+                return result
     return result

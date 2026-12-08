@@ -5,7 +5,7 @@ import subprocess
 from copy import deepcopy
 from pathlib import Path
 from src.recreation import RecreationBatch
-from src.material_variants import file_md5
+from src.material_variants import file_md5, retry_processing_write
 from src.media import (FFmpegCancelled,FFmpegError,validate_video,effective_video_bitrate_bps,
     MAXIMUM_UPLOAD_FILE_SIZE_BYTES,MINIMUM_VIDEO_BITRATE_KBPS,MAXIMUM_UPLOAD_BITRATE_KBPS)
 from src.upload import safe_filename_part
@@ -31,18 +31,25 @@ def _batch_for(manifest):
     for folder in manifest.parents:
         if (folder/'recreation.json').is_file():
             if not manifest.parent.is_relative_to((folder/'加工成品').resolve()):
-                raise ValueError('请选择来源批次“加工成品”目录中的 manifest.json')
+                raise ValueError('请选择来源批次“加工成品”目录中的加工清单')
             return RecreationBatch.load(folder,recover_interrupted=False)
     raise ValueError('未找到来源批次 recreation.json；请保留批次与加工目录结构')
 
 
 def inspect_manifest_recovery(path,*,should_stop=None,progress=None):
     manifest=Path(path).resolve()
-    if manifest.name!='manifest.json':raise ValueError('请选择加工记录 manifest.json')
+    temporary = manifest.name == 'manifest.json.tmp'
+    if manifest.name not in ('manifest.json', 'manifest.json.tmp'):
+        raise ValueError('请选择正式加工清单 manifest.json 或临时加工清单 manifest.json.tmp')
     batch=_batch_for(manifest)
     with manifest.open('rb') as stream:payload=stream.read(64*1024*1024+1)
     if len(payload)>64*1024*1024:raise ValueError('加工记录超过 64 MB，无法打开')
-    data=json.loads(payload.decode('utf-8-sig'))
+    try:
+        data=json.loads(payload.decode('utf-8-sig'))
+    except ValueError:
+        if temporary:
+            raise ValueError('临时加工清单不完整。请改选同目录的 manifest.json，成品文件先保留。') from None
+        raise ValueError('正式加工清单无法读取。若同目录有 manifest.json.tmp，可以单独选择检查。') from None
     if (not isinstance(data,dict) or not isinstance(data.get('options'),dict)
             or not isinstance(data.get('outputs'),list) or len(data['outputs'])>10000):
         raise ValueError('不是有效的加工记录')
@@ -92,7 +99,7 @@ def inspect_manifest_recovery(path,*,should_stop=None,progress=None):
         except FFmpegCancelled:raise
         except (OSError,ValueError,FFmpegError,TypeError,subprocess.SubprocessError) as exc:entry['reason']=str(exc)[-250:]
         entries.append(entry)
-    return {'manifest':str(manifest),'batch_folder':str(batch.folder),
+    return {'manifest':str(manifest),'temporary':temporary,'batch_folder':str(batch.folder),
         'batch_name':' / '.join(x['name'] or str(x['id']) for x in batch.state['dramas']),'entries':entries}
 
 
@@ -112,5 +119,5 @@ def commit_manifest_recovery(plan,indexes):
         outputs.append(item);seen.add(_identity(target))
     if outputs:
         batch.state['outputs'].extend(outputs)
-        batch.save()
+        retry_processing_write(batch.save)
     return batch,len(outputs)

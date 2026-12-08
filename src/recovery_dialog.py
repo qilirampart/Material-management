@@ -88,7 +88,8 @@ class RecoveryDialog(QDialog):
             self.plan=result['plan'];self.batch_label.setText('来源批次：'+self.plan['batch_name']+' · '+self.plan['batch_folder'])
             self.populate();entries=self.plan['entries']
             ready=sum(x['status']=='ready' for x in entries);duplicate=sum(x['status']=='duplicate' for x in entries)
-            self.status.setText(f'可恢复 {ready} 条 · 已存在 {duplicate} 条 · 不可恢复 {len(entries)-ready-duplicate} 条；勾选后恢复。')
+            kind = '临时清单 · ' if self.plan['temporary'] else ''
+            self.status.setText(f'{kind}可恢复 {ready} 条 · 已存在 {duplicate} 条 · 不可恢复 {len(entries)-ready-duplicate} 条；勾选后恢复。')
         elif 'batch' in result:
             self.saved_batch=result['batch'];self.saved_count+=result['count']
             for i in result['indexes']:self.plan['entries'][i].update(status='duplicate',reason='已恢复／已在成品列表')
