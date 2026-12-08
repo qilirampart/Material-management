@@ -14,7 +14,7 @@ on:
       version:
         description: Release version without the v prefix
         required: true
-        default: 0.5.11
+        default: 0.5.12
         type: string
 
 permissions:
@@ -201,11 +201,11 @@ jobs:
           name: v${{ needs.prepare.outputs.version }}
           generate_release_notes: true
           body: |
-            **批量改 MD5 / 微创新**：加工清单短时被占用时会自动重试写入。持续失败时保留已校验的成品，将没做的版本标为「尚未处理」，排除故障后可点击「重试未完成项」。
+            **软件更新支持断点续传**：网络短时中断会自动重试；保留的进度也可在重新点击「下载更新」时继续。更新文件通过完整性校验后才可安装。
 
-            **找回漏记成品**：「自动上传 → 找回加工成品」可选择普通清单 `manifest.json`，也能检查写入中断留下的 `manifest.json.tmp`，只恢复核对通过的成品。
+            **下载提示更明确**：区分连接中断、服务器拒绝和本地文件读写失败。
 
-            **错误详情**：「失败明细」会显示失败步骤、系统错误码和路径，可以一键复制诊断详情。
+            此修复从 v0.5.12 安装后生效。旧版若下载本版时仍频繁中断，可直接使用完整安装包覆盖安装。
 
             Windows：推荐下载 `DianzhongMaterialAssistant-Setup-版本号.exe` 完整安装包，无需另装 Python 或 FFmpeg。
 

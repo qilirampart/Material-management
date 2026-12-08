@@ -229,7 +229,7 @@ class SettingsPage(QWidget):
         self.dialog_messages = {}
         sections = [
             ('model', '图片检测模型', '管理模型、API 地址与密钥，测试图片识别', model),
-            ('updates', '软件更新', '检查版本与设置更新偏好 · 更新源待接入', updates),
+            ('updates', '软件更新', '检查版本、下载更新和设置更新偏好', updates),
             ('rules', '检测规则', '禁用文字、红果 logo 与片头抽帧规则', rules),
             ('storage', '任务与存储', '素材目录、下载参数、并发与任务提醒', storage),
         ]
@@ -402,6 +402,8 @@ class SettingsPage(QWidget):
         if not asset or (self.update_download_task and self.update_download_task.isRunning()):
             return
         self.download_update_button.setEnabled(False)
+        self.install_update_button.setEnabled(False)
+        self.downloaded_update = None
         self.update_state.setText(f"正在下载 {asset['name']}…")
 
         def task():
@@ -414,9 +416,14 @@ class SettingsPage(QWidget):
         def progress(data):
             total = data.get('total') or 0
             downloaded = data.get('downloaded') or 0
+            if data.get('phase') == 'retrying':
+                retained = f"已保留 {self._file_size(downloaded)}；" if downloaded else ''
+                self.update_state.setText(f"{data['reason']} {retained}正在重试（{data['retry']}/2）…")
+                return
             percent = f' {downloaded * 100 / total:.0f}%' if total else ''
             speed = self._file_size(data.get('bytes_per_second', 0)) + '/s'
-            self.update_state.setText(f"正在下载更新{percent}：{self._file_size(downloaded)}，{speed}。")
+            action = '正在续传' if data.get('resumed') else '正在下载'
+            self.update_state.setText(f"{action}更新{percent}：{self._file_size(downloaded)}，{speed}。")
 
         def finished(path):
             self.downloaded_update = Path(path)
