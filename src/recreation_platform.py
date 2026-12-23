@@ -7,7 +7,7 @@ import shutil
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from threading import Event
 from src.material_name_filter import normalize_exclude_name, NameFilter
@@ -104,6 +104,8 @@ def build_platform_job_script(job_id, operation, payload):
       }
       const ajax=new w.$ax(w.Feng.ctxPath+path,callback,
         response=>done({error:'平台请求失败（HTTP '+(Number(response?.status)||0)+'），请检查登录或重试',
+          date_limit:args.operation==='list' && String(response?.responseJSON?.message ||
+            response?.responseJSON?.msg || response?.responseText || '').includes('时间跨度不能超过366天'),
           status:Number(response?.status)||0,retry_after:Number(response?.getResponseHeader?.('Retry-After'))||5}),true);
       if(args.operation==='lookup'){
         ajax.setContentType('application/json;charset=UTF-8');ajax.setData(JSON.stringify(params));
@@ -195,6 +197,12 @@ class PlatformMaterialClient:
                 if result.get('pending') is False:
                     data = result.get('result', {})
                     if data.get('error'):
+                        if data.get('status') == 400 and operation == 'list':
+                            reason = ('时间跨度不能超过366天' if data.get('date_limit')
+                                      else '智投拒绝了查询参数，请核对日期和名称筛选')
+                            raise RecreationPlatformError(
+                                f"素材查询失败（HTTP 400）：{reason}。剧目 {payload['drama_id']}，"
+                                f"{payload['start_date']} 至 {payload['end_date']}，第 {payload['page']} 页")
                         if data.get('status') == 429:
                             raise PlatformRateLimited(data.get('retry_after'))
                         if data.get('status') in (401, 403):
@@ -233,13 +241,26 @@ def validate_material_url(url):
     return url
 
 
+def _query_windows(start_date, end_date):
+    """Newest first; both platform endpoints are inclusive."""
+    start, end = date.fromisoformat(start_date), date.fromisoformat(end_date)
+    if start > end:
+        raise ValueError('开始日期不能晚于结束日期')
+    windows = []
+    while True:
+        first = end - timedelta(days=min(364, (end - start).days))
+        windows.append((first.isoformat(), end.isoformat()))
+        if first == start:
+            return windows
+        end = first - timedelta(days=1)
+
+
 def collect_platform_materials(batch, client, start_date, end_date, *, progress=None, should_stop=None,exclude_name=None):
     if exclude_name is not None:
         exclude_name=normalize_exclude_name(exclude_name)
     filters=NameFilter.for_batch({**batch.state,**({'exclude_name':exclude_name} if exclude_name is not None else {})},query=True)
     remote_exclude=filters.exclude[0] if len(filters.exclude)==1 else ''
-    if date.fromisoformat(start_date) > date.fromisoformat(end_date):
-        raise ValueError('开始日期不能晚于结束日期')
+    windows = _query_windows(start_date, end_date)
     dates = {'start': start_date, 'end': end_date}
     if batch.state.get('sources') and batch.state.get('query_dates', dates) != dates:
         raise ValueError('查询日期已改变，请新建批次；原批次素材保留')
@@ -257,24 +278,26 @@ def collect_platform_materials(batch, client, start_date, end_date, *, progress=
                           'total': len(batch.state['dramas'])})
             resolved = client.lookup(drama)
             drama['name'] = resolved['name']
-            for keyword in filters.include or ('',):
-                expected_total = None
-                def fetch(current, page):
-                    nonlocal expected_total
-                    extra={'exclude_name':remote_exclude} if remote_exclude else {}
-                    payload = client.fetch_page(current, keyword, page, start_date, end_date,**extra)
-                    if expected_total is not None and payload['total'] != expected_total:
-                        raise ValueError('素材总数在翻页过程中发生变化，请重新查询')
-                    expected_total = payload['total']
-                    return payload
-                def persist_page(current, items, page):
-                    batch.record_page(current,items,page)
-                    if progress:
-                        progress({'phase': 'page', 'drama_id': current['id'], 'drama': current['name'],
-                                  'keyword': keyword, 'page': page, 'matched': len(batch.state['sources']),
-                                  'query_total': expected_total})
-                collect_all_pages(drama, fetch, on_page=persist_page, should_stop=should_stop,
-                                  accept=lambda item: not filters.reason(item.get('name','')))
+            for number, (first, last) in enumerate(windows, 1):
+                for keyword in filters.include or ('',):
+                    expected_total = None
+                    def fetch(current, page):
+                        nonlocal expected_total
+                        extra={'exclude_name':remote_exclude} if remote_exclude else {}
+                        payload = client.fetch_page(current, keyword, page, first, last,**extra)
+                        if expected_total is not None and payload['total'] != expected_total:
+                            raise ValueError('素材总数在翻页过程中发生变化，请重新查询')
+                        expected_total = payload['total']
+                        return payload
+                    def persist_page(current, items, page):
+                        batch.record_page(current,items,page)
+                        if progress:
+                            progress({'phase': 'page', 'drama_id': current['id'], 'drama': current['name'],
+                                      'keyword': keyword, 'page': page, 'matched': len(batch.state['sources']),
+                                      'window': number, 'windows': len(windows),
+                                      'query_total': expected_total})
+                    collect_all_pages(drama, fetch, on_page=persist_page, should_stop=should_stop,
+                                      accept=lambda item: not filters.reason(item.get('name','')))
         batch.state['collection_status'] = 'complete'
     except RecreationStopped:
         batch.state['collection_status'] = 'paused'

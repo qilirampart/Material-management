@@ -59,10 +59,11 @@ class RecreationPage(QWidget):
         box.addWidget(intro)
         dates = QHBoxLayout()
         dates.addWidget(label('上传日期'))
-        self.date_start = QDateEdit(QDate(2014, 1, 1))
+        self.date_start = QDateEdit(QDate.currentDate().addDays(-364))
         self.date_end = QDateEdit(QDate.currentDate())
         for edit in (self.date_start, self.date_end):
             edit.setCalendarPopup(True)
+            edit.setToolTip("默认最近 365 天；更长范围会从近到远分段查询并去重")
             edit.setDisplayFormat('yyyy-MM-dd')
             edit.setMinimumWidth(145)
             dates.addWidget(edit)
@@ -290,7 +291,7 @@ class RecreationPage(QWidget):
         self.refresh_outputs()
         self.platform.set_materials([], {}, {}, set(), self.batch.folder)
         dates = self.batch.state.get('query_dates', {})
-        self.date_start.setDate(QDate(2014, 1, 1))
+        self.date_start.setDate(QDate.currentDate().addDays(-364))
         self.date_end.setDate(QDate.currentDate())
         for key, edit in (('start', self.date_start), ('end', self.date_end)):
             if dates.get(key):
@@ -426,7 +427,8 @@ class RecreationPage(QWidget):
         if phase == 'lookup':
             text = f"查找剧目 {event['index']} / {event['total']} · {event['drama_id']}"
         elif phase == 'page':
-            text = f"{event['drama']} · {event['keyword']} 第 {event['page']} 页 · 已收集 {event['matched']} 条"
+            segment = f"第 {event['window']}/{event['windows']} 段 · " if event.get('windows', 1) > 1 else ''
+            text = segment + f"{event['drama']} · {event['keyword']} 第 {event['page']} 页 · 已收集 {event['matched']} 条"
         else:
             names = {'resolving': '读取原始视频地址', 'validating': '校验本地视频',
                      'downloaded': '下载完成', 'failed': '下载失败', 'downloading': '下载中','excluded':'名称已排除'}

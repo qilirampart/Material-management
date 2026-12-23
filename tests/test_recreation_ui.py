@@ -62,7 +62,7 @@ class RecreationUiTests(unittest.TestCase):
             self.assertNotIn('旧剧', page.collection_status.text())
             self.assertEqual(page.collection_bar.maximum(), 1)
             self.assertEqual(page.collection_bar.value(), 0)
-            self.assertEqual(page.date_start.date(), QDate(2014, 1, 1))
+            self.assertEqual(page.date_start.date(), QDate.currentDate().addDays(-364))
             page.close()
 
     def test_invalid_startup_preferences_do_not_prevent_opening_workspace(self):
@@ -200,7 +200,7 @@ class RecreationUiTests(unittest.TestCase):
                                    'recreation_preferences_path': str(Path(folder) / 'prefs.json')})
             page.drama_input.setPlainText('4100-测试剧')
             page.create_batch()
-            self.assertEqual(page.date_start.date().toString('yyyy-MM-dd'), '2014-01-01')
+            self.assertEqual(page.date_start.date(), QDate.currentDate().addDays(-364))
             page.batch.record_page(page.batch.state['dramas'][0], [{'id': '1', 'name': '二创'}], 1)
             page.batch.begin_download('4100_1')
             page._sync_collection_state()

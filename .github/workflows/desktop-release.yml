@@ -14,7 +14,7 @@ on:
       version:
         description: Release version without the v prefix
         required: true
-        default: 0.5.12
+        default: 0.5.13
         type: string
 
 permissions:
@@ -201,11 +201,11 @@ jobs:
           name: v${{ needs.prepare.outputs.version }}
           generate_release_notes: true
           body: |
-            **软件更新支持断点续传**：网络短时中断会自动重试；保留的进度也可在重新点击「下载更新」时继续。更新文件通过完整性校验后才可安装。
+            **修复智投素材查询 HTTP 400**：新批次手动查询默认最近 365 天，不再从 2014 年开始。
 
-            **下载提示更明确**：区分连接中断、服务器拒绝和本地文件读写失败。
+            **长时间范围自动分段**：手动查询、多剧批量处理和定时扫描均按日期从近到远查询并去重。历史批次保留原日期，手动查询显示分段进度。
 
-            此修复从 v0.5.12 安装后生效。旧版若下载本版时仍频繁中断，可直接使用完整安装包覆盖安装。
+            智投返回日期跨度超限时，提示具体原因、剧目 ID、日期和页码，不再误提示重新登录。
 
             Windows：推荐下载 `DianzhongMaterialAssistant-Setup-版本号.exe` 完整安装包，无需另装 Python 或 FFmpeg。
 

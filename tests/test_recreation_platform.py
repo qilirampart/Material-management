@@ -9,7 +9,7 @@ from src.recreation import RecreationBatch, RecreationStopped
 from src.recreation_platform import (
     build_platform_job_script, collect_platform_materials, download_platform_materials, download_material,
     parse_material_page, validate_material_url,
-    PlatformMaterialClient, PlatformRateLimited,
+    PlatformMaterialClient, PlatformRateLimited, RecreationPlatformError, _query_windows,
 )
 from src.media import run
 
@@ -250,6 +250,34 @@ class RecreationPlatformTests(unittest.TestCase):
                     'https://user:pass@material.wuread.cn/video'):
             with self.assertRaises(ValueError):
                 validate_material_url(url)
+
+    def test_query_windows_cover_leap_day_and_preserve_history_on_retry(self):
+        self.assertEqual(_query_windows('2024-02-29', '2025-02-28'),
+                         [('2024-03-01', '2025-02-28'), ('2024-02-29', '2024-02-29')])
+        with tempfile.TemporaryDirectory() as folder:
+            batch = RecreationBatch.create(folder, [{'id':'4100','name':'剧'}], include_name='')
+            client = Mock()
+            client.lookup.return_value = batch.state['dramas'][0]
+            recent = dict(items=[dict(id='1', name='新')], total=1, has_next=False)
+            old = dict(items=[dict(id='1', name='重复'), dict(id='2', name='旧')], total=2, has_next=False)
+            client.fetch_page.side_effect = [recent, RecreationStopped(), recent, old]
+            dates = ('2024-02-29', '2025-02-28')
+            collect_platform_materials(batch, client, *dates)
+            self.assertEqual(batch.state['collection_status'], 'paused')
+            batch = RecreationBatch.load(batch.folder)
+            self.assertEqual(batch.state['query_dates'], dict(zip(('start','end'), dates)))
+            collect_platform_materials(batch, client, *dates)
+            self.assertEqual([x['name'] for x in batch.state['sources']], ['新','旧'])
+            self.assertEqual(batch.state['collection_status'], 'complete')
+            self.assertEqual([x.args[2:] for x in client.fetch_page.call_args_list],
+                             [(1,'2024-03-01','2025-02-28'), (1,'2024-02-29','2024-02-29')] * 2)
+
+    def test_date_error_identifies_failed_page_without_login_advice(self):
+        result = dict(error='请检查登录', status=400, date_limit=True)
+        with patch('src.recreation_platform.evaluate_edge_page',
+                   side_effect=[dict(started=True), dict(pending=False, result=result), None]):
+            with self.assertRaisesRegex(RecreationPlatformError, '时间跨度不能超过366天.*4100.*第 2 页'):
+                PlatformMaterialClient('test').fetch_page({'id':'4100'}, '', 2, '2014-01-01','2026-12-23')
 
     def test_collects_both_keywords_and_persists_union_without_changing_other_batch(self):
         class Client:

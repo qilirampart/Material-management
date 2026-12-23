@@ -19,12 +19,12 @@ class MaterialNameFilterTests(unittest.TestCase):
             batch=RecreationBatch.create(folder,[{'id':'4100','name':'测试剧'}],
                                          include_name='高光，口播',exclude_name='旧版；小方块')
             client=Client()
-            collect_platform_materials(batch,client,'2014-01-01','2026-11-15')
+            collect_platform_materials(batch,client,'2026-01-01','2026-11-15')
             self.assertEqual(client.calls,[('高光',{}),('口播',{})])
             self.assertEqual([x['source_material_id'] for x in batch.state['sources']],['1'])
             client.calls.clear()
             batch.state.update(include_name='',exclude_name='')
-            collect_platform_materials(batch,client,'2014-01-01','2026-11-15')
+            collect_platform_materials(batch,client,'2026-01-01','2026-11-15')
             self.assertEqual(client.calls,[('',{})])
             self.assertEqual(len(batch.state['sources']),4)
 
@@ -38,7 +38,7 @@ class MaterialNameFilterTests(unittest.TestCase):
                     'has_next':False,'total':2}
         with tempfile.TemporaryDirectory() as folder:
             batch=RecreationBatch.create(folder,[{'id':'4100','name':'测试剧'}]);client=Client()
-            result=collect_platform_materials(batch,client,'2014-01-01','2026-11-15',exclude_name='小方块')
+            result=collect_platform_materials(batch,client,'2026-01-01','2026-11-15',exclude_name='小方块')
             self.assertEqual(client.filters,['小方块','小方块'])
             self.assertEqual([x['name'] for x in batch.state['sources']],['精剪原片-横版'])
             self.assertEqual(RecreationBatch.load(batch.folder).state['exclude_name'],'小方块')
