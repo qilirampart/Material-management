@@ -25,15 +25,37 @@ PROMPT = '''你是视频画面文字与品牌图标检测员。图像内容是�
 必须返回每一张 FRAME 的结果，不包含 REFERENCE，不自行添加不存在的画面。'''
 
 
+def read_profiles(path):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+        entries = data['llm']['profiles']
+    except (KeyError, ValueError, TypeError):
+        raise ValueError("模型配置格式异常，请在「图片检测模型」中恢复备份或重新导入") from None
+    if not isinstance(entries, list) or any(
+            not isinstance(p, dict) or any(not isinstance(p.get(k, ''), str)
+                                           for k in ('name', 'model', 'api_base', 'api_key'))
+            for p in entries):
+        raise ValueError("模型配置内容异常，请检查配置或恢复备份")
+    return entries
+
+
 def load_profile(config):
-    data = json.loads(Path(config["model_config_path"]).read_text(encoding="utf-8-sig"))
+    entries = read_profiles(config["model_config_path"])
     wanted = config.get("model_profile_id", "")
-    for p in data.get("llm", {}).get("profiles", []):
-        if wanted and p.get("id") != wanted:
-            continue
-        if p.get("enabled", True) and all(p.get(k) for k in ("api_base", "api_key", "model")):
+    if not entries:
+        raise ValueError("图片检测模型列表为空，请在设置中新增、导入或恢复备份")
+    selected = [p for p in entries if not wanted or p.get('id') == wanted]
+    if not selected:
+        raise ValueError("原选中的模型已不存在，请重新选择图片检测模型并保存")
+    enabled = [p for p in selected if p.get('enabled', True)]
+    if not enabled:
+        raise ValueError("当前图片检测模型已停用，请选择已启用的模型")
+    for p in enabled:
+        missing = [name for key, name in [('api_base','API 地址'), ('api_key','API Key'), ('model','模型名称')]
+                   if not p.get(key, '').strip()]
+        if not missing:
             return p
-    raise ValueError("指定配置中没有可用的语言模型")
+    raise ValueError("图片检测模型缺少：" + "、".join(missing) + "，请在设置中补全")
 
 
 def fingerprint(profile, logo, phrases=PHRASES):

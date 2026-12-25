@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushB
     QFileDialog, QMessageBox, QGridLayout, QDialog, QScrollArea)
 from src.paths import APP_RUNTIME_ROOT, RESOURCE_ROOT
 from src.update import APP_VERSION, REPOSITORY, check_for_update, download_update
-from src.vision import PHRASES, image_part
+from src.vision import PHRASES, image_part, read_profiles
 
 STYLE = """
 QMainWindow { background:#F4F6F8; }
@@ -149,10 +149,11 @@ class SettingsPage(QWidget):
         actions.addWidget(btn('新增', self.new_profile))
         actions.addWidget(btn('删除', self.delete_profile))
         actions.addWidget(btn('导入配置', self.import_profiles))
+        actions.addWidget(btn('恢复备份', self.restore_profiles))
         self.test_button = btn('测试图片识别', self.test_model)
         actions.addWidget(self.test_button)
         box.addLayout(actions)
-        box.addWidget(label('密钥仅保存在本机；检测模型支持 OpenAI 兼容接口。'))
+        box.addWidget(label('本机保留上一版模型配置，含密钥，请勿外发。恢复后点击保存才生效。'))
 
         updates, box = card('软件更新')
         box.addWidget(label(f'当前版本  v{APP_VERSION}', 'section'))
@@ -257,9 +258,10 @@ class SettingsPage(QWidget):
             layout.addLayout(actions)
             self.dialogs[key] = dialog
             self.dialog_messages[key] = feedback
+        self._models_loaded = False
         try:
-            data = json.loads(Path(config['model_config_path']).read_text(encoding='utf-8-sig'))
-            self.entries = data.get('llm', {}).get('profiles', [])
+            self.entries = read_profiles(config['model_config_path'])
+            self._models_loaded = bool(self.entries)
         except (OSError, ValueError, KeyError):
             pass
         self.profiles.currentIndexChanged.connect(self.select_profile)
@@ -296,7 +298,7 @@ class SettingsPage(QWidget):
             self.desktop_notices.setChecked(notices)
 
     def save_dialog(self, dialog):
-        if self.save():
+        if self.save(save_models=dialog is self.dialogs['model']):
             dialog.accept()
 
     def capture(self):
@@ -332,12 +334,24 @@ class SettingsPage(QWidget):
             self.entries.pop(self.active)
             self.rebuild_profiles()
 
+    def restore_profiles(self):
+        try:
+            entries = read_profiles(APP_RUNTIME_ROOT / 'model_profiles.backup.json')
+            if not entries:
+                raise ValueError()
+        except (ValueError, OSError):
+            self.set_message('没有可用的本机备份，请导入模型配置。')
+            return
+        self.entries = entries
+        self.rebuild_profiles(self.config.get('model_profile_id'))
+        self.set_message('已载入上一版配置，请核对当前模型。点击保存生效，取消可撤销。')
+
     def import_profiles(self):
         path, _ = QFileDialog.getOpenFileName(self, '导入模型配置', '', 'JSON (*.json)')
         if path:
             try:
-                entries = json.loads(Path(path).read_text(encoding='utf-8-sig'))['llm']['profiles']
-                if not isinstance(entries, list) or not all(isinstance(p, dict) for p in entries):
+                entries = read_profiles(path)
+                if not entries:
                     raise ValueError()
                 self.capture()
                 self.entries.extend(dict(p, id=uuid.uuid4().hex) for p in entries)
@@ -501,7 +515,7 @@ class SettingsPage(QWidget):
         self.testing.finished.connect(lambda: self.test_button.setEnabled(True))
         self.testing.start()
 
-    def save(self):
+    def save(self, *, save_models=False):
         from src.batch import save_json
         from PySide6.QtCore import QUrl
         self.capture()
@@ -516,15 +530,36 @@ class SettingsPage(QWidget):
         if not config['output_root'] or not config['phrases']:
             self.set_message('请填写素材目录和检测短语。')
             return
-        path = APP_RUNTIME_ROOT / 'model_profiles.json'
-        path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            save_json(path, {'llm': {'profiles': self.entries}})
-        except OSError:
-            self.set_message('模型配置保存失败，请检查目录权限。')
-            return
-        config.update(model_config_path=str(path), model_profile_id=self.profiles.currentData() or '',
-                      restore_batch=self.restore.isChecked(), auto_check_update=self.auto_update.isChecked(),
+        if save_models:
+            if not self.entries and not self._models_loaded:
+                self.set_message('未保存空配置。请新增、导入或恢复模型，原文件保持不变。')
+                return
+            if not self.entries and QMessageBox.question(
+                    self, '清空模型配置', '确认删除全部模型？检测将无法使用，本机仍保留上一版备份。',
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
+            if self.entries and not all(self.entries[self.active].get(k, '').strip()
+                                        for k in ('api_base', 'api_key', 'model')):
+                self.set_message('请补全当前模型的 API 地址、密钥和模型名称。原配置未修改。')
+                return
+            path = APP_RUNTIME_ROOT / 'model_profiles.json'
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    previous = read_profiles(path)
+                except (FileNotFoundError, ValueError):
+                    previous = []
+                if previous != self.entries:
+                    if any(all(p.get(k, '').strip() for k in ('api_base', 'api_key', 'model'))
+                           for p in previous):
+                        save_json(APP_RUNTIME_ROOT / 'model_profiles.backup.json', {'llm': {'profiles': previous}})
+                    save_json(path, {'llm': {'profiles': self.entries}})
+            except OSError:
+                self.set_message('无法读取、备份或保存模型配置，请检查目录权限。')
+                return
+            config.update(model_config_path=str(path), model_profile_id=self.profiles.currentData() or '')
+            self._models_loaded = bool(self.entries)
+        config.update(restore_batch=self.restore.isChecked(), auto_check_update=self.auto_update.isChecked(),
                       md5_lanes=self.md5_lanes.currentData(), md5_overlap=self.md5_overlap.isChecked(),
                       md5_upload_overlap=self.md5_upload_overlap.isChecked(),
                       recreation_prefetch=self.recreation_prefetch.isChecked(),

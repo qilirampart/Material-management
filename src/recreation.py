@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 
 from src.batch import save_json
+from src.material_variants import retry_processing_write
 from src.task_input import local_files_to_rows
 from src.upload import safe_filename_part
 from src.media import validate_video
@@ -117,6 +118,7 @@ class RecreationBatch:
         NameFilter.for_batch(state)
         interrupted = False
         if recover_interrupted and state.get('collection_status') == 'in_progress':
+            batch._recover_query_page()
             state['collection_status'] = 'paused'
             interrupted = True
         for item in batch.state['sources']:
@@ -128,7 +130,36 @@ class RecreationBatch:
         return batch
 
     def save(self):
-        save_json(self.folder / 'recreation.json', self.state)
+        retry_processing_write(lambda: save_json(self.folder / 'recreation.json', self.state))
+
+    def _recover_query_page(self):
+        """Recover only new remote IDs, never paths, outputs or upload state."""
+        pending = self.folder / 'recreation.json.tmp'
+        if not self.state.get('query_run') or pending.is_symlink():
+            return
+        try:
+            candidate = json.loads(pending.read_text(encoding='utf-8'))
+        except (FileNotFoundError, ValueError):
+            return
+        if not isinstance(candidate, dict) or candidate.get('query_run') != self.state['query_run']:
+            return
+        rows = candidate.get('sources')
+        saved = self.state['sources']
+        if not isinstance(rows, list) or rows[:len(saved)] != saved:
+            return
+        dramas = {x['id']: x for x in self.state['dramas']}
+        additions = rows[len(saved):]
+        for row in additions:
+            if (not isinstance(row, dict) or not isinstance(row.get('drama_id'), str)
+                    or row['drama_id'] not in dramas or not isinstance(row.get('name'), str)
+                    or not re.fullmatch(r'[0-9]+', str(row.get('source_material_id')))
+                    or row.get('path') != '' or row.get('download_status') != 'pending'):
+                return
+        for drama_id, drama in dramas.items():
+            items = [{'id': row['source_material_id'], 'name': row['name']}
+                     for row in additions if row['drama_id'] == drama_id]
+            if items:
+                self._append_materials(drama, items)
 
     def add_local_sources(self, paths, drama):
         existing = {(x['drama_id'], str(Path(x['path']).resolve()).casefold())
@@ -157,6 +188,12 @@ class RecreationBatch:
 
     def record_page(self, drama, materials, page):
         """Durably retain each collected page before moving to the next one."""
+        self._append_materials(drama, materials)
+        self.state['collection_status'] = 'in_progress'
+        self.state['last_page'] = {'drama_id': drama['id'], 'page': page}
+        self.save()
+
+    def _append_materials(self, drama, materials):
         existing = {x['video_id'] for x in self.state['sources']}
         for item in materials:
             identity = drama['id'] + '_' + str(item['id'])
@@ -169,9 +206,6 @@ class RecreationBatch:
                 'upload_drama_info': {'drama_platform_id': drama['id'], 'drama_name': drama['name']},
             })
             existing.add(identity)
-        self.state['collection_status'] = 'in_progress'
-        self.state['last_page'] = {'drama_id': drama['id'], 'page': page}
-        self.save()
 
     def download_target(self, material):
         drama = safe_filename_part(material['drama']) or material['drama_id']

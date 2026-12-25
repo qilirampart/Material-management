@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QFileDialog, QInputDialog, QDateEdit, QProgressBar, QMessageBox,QLineEdit,
 )
 from src.batch import save_json
+from src.material_variants import processing_io_detail
 from src.desktop_widgets import PlatformPage, button, title, local_open
 from src.paths import APP_RUNTIME_ROOT
 from src.recreation import RecreationBatch, RecreationStopped, parse_dramas
@@ -142,7 +143,14 @@ class RecreationPage(QWidget):
         self.platform = PlatformPage(isolated_config, workflow='recreation')
         self.tabs.addTab(self.platform, '3 上传准备')
         self.message = label('先创建批次或打开历史批次')
-        outer.addWidget(self.message)
+        self.message.setTextFormat(Qt.PlainText)
+        self.message.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        status = QHBoxLayout()
+        status.addWidget(self.message, 1)
+        self.copy_error = button('复制上次错误', self._copy_error)
+        self.copy_error.hide()
+        status.addWidget(self.copy_error)
+        outer.addLayout(status)
         if restore:
             self.restore_last_batch()
 
@@ -360,7 +368,10 @@ class RecreationPage(QWidget):
         def execute():
             try:
                 batch = RecreationBatch.load(folder)
-            except (OSError, ValueError):
+            except OSError as exc:
+                detail = processing_io_detail(exc, folder / 'recreation.json')
+                raise RecreationPlatformError(f'无法打开批次 {folder.name}：{detail}') from None
+            except ValueError:
                 raise RecreationPlatformError('当前批次记录无法读取，请检查目录后重新打开批次') from None
             try:
                 ws_url = find_page_ws_url(url, port, target_id=target_id)
@@ -381,8 +392,9 @@ class RecreationPage(QWidget):
                     on_saved=lambda item: history.note(item['drama_id'], item['source_material_id']))
             except ValueError as exc:
                 raise RecreationPlatformError(str(exc)) from None
-            except OSError:
-                raise RecreationPlatformError('无法保存素材或批次记录，请检查磁盘空间及目录权限') from None
+            except OSError as exc:
+                detail = processing_io_detail(exc, folder / 'recreation.json')
+                raise RecreationPlatformError(f'批次 {folder.name} 文件操作失败：{detail}') from None
         task = Background(execute, self)
         self.collection_task = task
         task.progress.connect(self.show_collection_progress)
@@ -390,6 +402,7 @@ class RecreationPage(QWidget):
         task.failed.connect(self.collection_failed)
         task.finished.connect(self.collection_finished)
         self._set_collection_busy(True)
+        self.copy_error.hide()
         self.message.clear()
         self.collection_status.setText('正在连接智投素材管理…')
         self.collection_bar.setRange(0, 0)
@@ -421,6 +434,9 @@ class RecreationPage(QWidget):
 
     def show_collection_progress(self, event):
         phase = event['phase']
+        if phase == 'query_retry':
+            self.collection_status.setText(f"智投连接中断，正在重试查询 {event['retry']} / 2…")
+            return
         if phase == 'rate_limited':
             self.collection_status.setText(f"平台限流，等待 {event['seconds']} 秒后重试…")
             return
@@ -468,11 +484,17 @@ class RecreationPage(QWidget):
                                         ' · 已停止' if result.get('stopped') else ''))
         return True
 
+    def _copy_error(self):
+        from PySide6.QtWidgets import QApplication
+        QApplication.clipboard().setText(self._collection_error)
+
     def collection_failed(self, message):
         if self._sync_collection_state():
             self.message.setText(message)
         else:
             self.message.setText(message + '；' + self.message.text())
+        self._collection_error = self.message.text()
+        self.copy_error.show()
 
     def collection_finished(self):
         self._set_collection_busy(False)
@@ -530,7 +552,7 @@ class RecreationPage(QWidget):
         try:
             values=tuple(', '.join(normalize_name_terms(text)) for text in current)
             if values!=old:
-                updated=RecreationBatch.load(self.batch.folder,recover_interrupted=False)
+                updated=RecreationBatch.load(self.batch.folder)
                 updated.state.update(include_name=values[0],exclude_name=values[1])
                 updated.save();self.batch=updated
                 self.refresh_sources()

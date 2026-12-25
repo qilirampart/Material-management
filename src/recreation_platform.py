@@ -14,6 +14,7 @@ from src.material_name_filter import normalize_exclude_name, NameFilter
 from urllib.parse import urlsplit
 
 import requests
+from websocket import WebSocketConnectionClosedException, WebSocketTimeoutException
 
 from src.edge_cdp import evaluate_edge_page
 from src.media import FFmpegCancelled, validate_video
@@ -26,6 +27,10 @@ class RecreationPlatformError(RuntimeError):
 
 class DownloadQueueBlocked(RecreationPlatformError):
     """Shared dependency failed; pause without consuming unrelated jobs."""
+
+
+class PlatformDisconnected(DownloadQueueBlocked):
+    """Temporary failure communicating with the platform or embedded browser."""
 
 
 class MaterialURLRejected(RecreationPlatformError):
@@ -168,6 +173,7 @@ class PlatformMaterialClient:
         raise RecreationPlatformError('素材管理页面未加载完成，尚未查询剧目；请回到“01 登录点众智投”确认登录并打开素材管理后重试')
 
     def _request(self, operation, *, cancelled=None, **payload):
+        retries = 0
         for attempt in range(4):
             self._wait(max(0, 3 - (time.monotonic() - self.last_request_at)), cancelled)
             self._check_stop(cancelled)
@@ -181,6 +187,23 @@ class PlatformMaterialClient:
                 if self.on_wait:
                     self.on_wait({'phase': 'rate_limited', 'seconds': seconds})
                 self._wait(seconds, cancelled)
+            except (OSError, WebSocketConnectionClosedException, WebSocketTimeoutException,
+                    PlatformDisconnected) as exc:
+                # Only repeat read-only lookups, never file transfers or submissions.
+                if operation not in ('lookup', 'list') or retries >= 2 or attempt == 3:
+                    detail = str(exc) if isinstance(exc, PlatformDisconnected) else type(exc).__name__
+                    if getattr(exc, 'winerror', None):
+                        detail += f' · WinError {exc.winerror}'
+                    elif getattr(exc, 'errno', None):
+                        detail += f' · errno {exc.errno}'
+                    target = payload.get('drama_id') or payload.get('material_id')
+                    page = f" 第 {payload['page']} 页" if operation == 'list' else ''
+                    raise DownloadQueueBlocked(
+                        f'智投连接中断（{detail}）· ID {target}{page}。请检查智投页面和网络后重试') from None
+                retries += 1
+                if self.on_wait:
+                    self.on_wait({'phase': 'query_retry', 'retry': retries})
+                self._wait(3 * retries, cancelled)
 
     def _request_once(self, operation, *, cancelled=None, **payload):
         self._check_stop(cancelled)
@@ -208,7 +231,7 @@ class PlatformMaterialClient:
                         if data.get('status') in (401, 403):
                             raise DownloadQueueBlocked('智投返回登录或权限错误，请确认登录后继续')
                         if data.get('status') in (0, 502, 503, 504):
-                            raise DownloadQueueBlocked('智投连接异常，请检查网络后继续')
+                            raise PlatformDisconnected(f"HTTP {data['status']}" if data['status'] else '未收到响应')
                         raise RecreationPlatformError(data['error'])
                     return data
                 time.sleep(0.25)
@@ -268,6 +291,7 @@ def collect_platform_materials(batch, client, start_date, end_date, *, progress=
     if exclude_name is not None:
         batch.state['exclude_name']=exclude_name
     batch.state['collection_status'] = 'in_progress'
+    batch.state['query_run'] = uuid.uuid4().hex
     batch.save()
     try:
         for index, drama in enumerate(batch.state['dramas'], 1):
@@ -301,6 +325,9 @@ def collect_platform_materials(batch, client, start_date, end_date, *, progress=
         batch.state['collection_status'] = 'complete'
     except RecreationStopped:
         batch.state['collection_status'] = 'paused'
+    except OSError:
+        # Do not overwrite a completed temporary page after replace failed.
+        raise
     except Exception:
         batch.state['collection_status'] = 'failed'
         batch.save()

@@ -13,7 +13,7 @@ from src.ui_design import card, label, btn, Background
 from src.desktop_widgets import local_open
 from src.variant_dialog import VariantDialog
 from src.material_variants import (VariantOptions, generate_variants, processing_io_detail,
-    render_micro_preview, retry_processing_write)
+    render_micro_preview)
 from src.micro_preview import MicroPreviewDialog
 from src.media import FFmpegCancelled, FFmpegError
 from src.recreation import RecreationBatch
@@ -416,7 +416,7 @@ class ProcessingWorkbench(QWidget):
                 try:
                     if result['outputs']:
                         batch = RecreationBatch.load(folder, recover_interrupted=False)
-                        retry_processing_write(lambda: batch.add_outputs(result['outputs']))
+                        batch.add_outputs(result['outputs'])
                 except (OSError, ValueError) as exc:
                     info = processing_io_detail(exc, Path(folder)/'recreation.json') if isinstance(exc, OSError) else str(exc)
                     unrecorded = set(result.get('manifest_unrecorded', []))

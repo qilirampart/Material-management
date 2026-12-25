@@ -14,7 +14,7 @@ on:
       version:
         description: Release version without the v prefix
         required: true
-        default: 0.5.13
+        default: 0.5.14
         type: string
 
 permissions:
@@ -201,11 +201,11 @@ jobs:
           name: v${{ needs.prepare.outputs.version }}
           generate_release_notes: true
           body: |
-            **修复智投素材查询 HTTP 400**：新批次手动查询默认最近 365 天，不再从 2014 年开始。
+            **智投查询更稳定**：查询剧目和素材列表时遇到短暂断连，最多自动重试两次。区分连接异常和文件读写错误，支持「复制上次错误」。
 
-            **长时间范围自动分段**：手动查询、多剧批量处理和定时扫描均按日期从近到远查询并去重。历史批次保留原日期，手动查询显示分段进度。
+            **批次记录保护**：文件短暂被占用时自动重试。查询意外中断后，重新打开原批次时会尝试从同次查询的完整临时记录恢复新增素材。
 
-            智投返回日期跨度超限时，提示具体原因、剧目 ID、日期和页码，不再误提示重新登录。
+            **图片检测模型保护**：保存其他设置不再改写模型配置。修改模型时在本机备份上一版有效配置，可在「设置 → 图片检测模型 → 恢复备份」中核对后保存。备份含密钥，请勿外发。
 
             Windows：推荐下载 `DianzhongMaterialAssistant-Setup-版本号.exe` 完整安装包，无需另装 Python 或 FFmpeg。
 

@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from src.batch import save_json
 from src.material_name_filter import NameFilter, normalize_exclude_name, normalize_name_terms
-from src.material_variants import VariantOptions, generate_variants, processing_io_detail, retry_processing_write
+from src.material_variants import VariantOptions, generate_variants, processing_io_detail
 from src.micro_presets import validate_settings
 from src.recreation import RecreationBatch
 from src.recreation_platform import collect_platform_materials, download_platform_materials
@@ -224,7 +224,7 @@ def run_schedule(task, batch, client, history, window, should_stop, *, progress=
                                    progress=progress, versions_by_id=versions)
         try:
             if result['outputs']:
-                retry_processing_write(lambda: batch.add_outputs(result['outputs']))
+                batch.add_outputs(result['outputs'])
         except OSError as exc:
             info = processing_io_detail(exc, batch.folder/'recreation.json')
             advice = ('有成品未写入加工清单；请保留这些文件，核对后再决定是否重试。\n成品：'

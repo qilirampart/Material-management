@@ -14,7 +14,7 @@ from urllib.parse import urlparse
 import requests
 
 
-APP_VERSION = "0.5.13"
+APP_VERSION = "0.5.14"
 REPOSITORY = "qilirampart/Material-management"
 LATEST_RELEASE_URL = f"https://api.github.com/repos/{REPOSITORY}/releases/latest"
 LATEST_RELEASE_PAGE_URL = f"https://github.com/{REPOSITORY}/releases/latest"

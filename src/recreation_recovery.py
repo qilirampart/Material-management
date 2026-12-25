@@ -5,7 +5,7 @@ import subprocess
 from copy import deepcopy
 from pathlib import Path
 from src.recreation import RecreationBatch
-from src.material_variants import file_md5, retry_processing_write
+from src.material_variants import file_md5
 from src.media import (FFmpegCancelled,FFmpegError,validate_video,effective_video_bitrate_bps,
     MAXIMUM_UPLOAD_FILE_SIZE_BYTES,MINIMUM_VIDEO_BITRATE_KBPS,MAXIMUM_UPLOAD_BITRATE_KBPS)
 from src.upload import safe_filename_part
@@ -119,5 +119,5 @@ def commit_manifest_recovery(plan,indexes):
         outputs.append(item);seen.add(_identity(target))
     if outputs:
         batch.state['outputs'].extend(outputs)
-        retry_processing_write(batch.save)
+        batch.save()
     return batch,len(outputs)
